@@ -1,0 +1,37 @@
+[package]
+name = "boje"
+version = "18.0.0"
+edition = "2021"
+rust-version = "1.89"
+description = "BOJE, a UCI chess engine with its neural network inside"
+publish = false
+
+[lib]
+name = "boje_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "BOJE"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+
+[features]
+stats = []
+prof = []
+
+[profile.prof]
+inherits = "release"
+debug = "line-tables-only"
+strip = false
+
+# For tests: compiles in a fraction of the time.
+[profile.quick]
+inherits = "release"
+lto = "off"
+codegen-units = 16
