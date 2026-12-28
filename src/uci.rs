@@ -160,7 +160,10 @@ struct Ctx {
     /// those of `idle`: a hash table that is replaced must not be kept alive from here.
     live: Mutex<Arc<Shared>>,
     idle: Arc<Shared>,
+    /// The search has no end of its own: `stop` must come, or something else that ends it.
     endless: AtomicBool,
+    /// Nor will it have one when the opponent has played the move that BOJE ponders about.
+    open: AtomicBool,
 }
 
 pub fn run() {
@@ -169,7 +172,7 @@ pub fn run() {
     let tune = std::env::var("BOJE_TUNE").is_ok_and(|v| v == "1");
     let u = Uci { keys: vec![pos.key], pos, hash: 16, threads: 1, pool: Pool::new(&sh, 1), sh, tune };
     let idle = nobody();
-    let ctx = Ctx { input: Mutex::new(()), engine: Mutex::new(u), live: Mutex::new(idle.clone()), idle, endless: AtomicBool::new(false) };
+    let ctx = Ctx { input: Mutex::new(()), engine: Mutex::new(u), live: Mutex::new(idle.clone()), idle, endless: AtomicBool::new(false), open: AtomicBool::new(false) };
     thread::scope(|sc| {
         for _ in 0..2 {
             thread::Builder::new().stack_size(STACK).spawn_scoped(sc, || listen(&ctx)).expect("cannot start a thread");
@@ -178,16 +181,27 @@ pub fn run() {
 }
 
 fn listen(ctx: &Ctx) {
-    let mut line = String::new();
+    let mut bytes = Vec::new();
     loop {
         let role = ctx.input.lock().unwrap();
-        line.clear();
-        let n = std::io::stdin().lock().read_line(&mut line).unwrap_or(0);
+        bytes.clear();
+        // Bytes, not text: many Windows programs do not write UTF-8, and one letter of a folder's name
+        // must not look like the end of the input.
+        let n = std::io::stdin().lock().read_until(b'\n', &mut bytes).unwrap_or(0);
+        let line = String::from_utf8_lossy(&bytes);
         let now = Clock::now();
         let halt = || {
             let live = ctx.live.lock().unwrap();
             live.pondering.store(false, Relaxed);
             live.stop.store(true, Relaxed);
+        };
+        // For all that belongs between two searches. An endless one is over when such a command comes: the
+        // next line is read only after this one, so nobody would ever see its `stop`.
+        let leisure = || {
+            if ctx.endless.load(Relaxed) {
+                halt();
+            }
+            ctx.engine.lock().unwrap()
         };
         if n == 0 {
             // Input closed. Let a limited search finish and answer.
@@ -202,19 +216,24 @@ fn listen(ctx: &Ctx) {
             None => {}
             Some("isready") => println!("readyok"),
             Some("stop") => halt(),
-            Some("ponderhit") => ctx.live.lock().unwrap().pondering.store(false, Relaxed),
+            Some("ponderhit") => {
+                ctx.live.lock().unwrap().pondering.store(false, Relaxed);
+                ctx.endless.store(ctx.open.load(Relaxed), Relaxed);
+            }
             Some("quit") => {
                 halt();
                 let _done = ctx.engine.lock().unwrap();
                 std::process::exit(0);
             }
             Some("go") if w.get(1) != Some(&"perft") => {
-                let mut u = ctx.engine.lock().unwrap();
+                let mut u = leisure();
                 let lim = u.limits(&w[1..]);
                 // Arm the flags before anyone else can read a `stop`.
                 u.sh.stop.store(false, Relaxed);
                 u.sh.pondering.store(lim.ponder, Relaxed);
-                ctx.endless.store(lim.infinite || lim.ponder, Relaxed);
+                let open = lim.is_open(u.pos.stm as usize);
+                ctx.open.store(open, Relaxed);
+                ctx.endless.store(open || lim.ponder, Relaxed);
                 *ctx.live.lock().unwrap() = u.sh.clone();
                 drop(role);
                 let (p, keys) = (u.pos, std::mem::take(&mut u.keys));
@@ -227,7 +246,9 @@ fn listen(ctx: &Ctx) {
                     println!("bestmove {}", m.uci());
                 }
             }
-            Some(_) => ctx.engine.lock().unwrap().command(&w),
+            Some("uci" | "ucinewgame" | "position" | "go" | "setoption" | "eval" | "d") => leisure().command(&w),
+            // "debug" and words that nobody knows may come at any time and disturb nothing.
+            Some(_) => {}
         }
         let _ = std::io::stdout().flush();
     }
@@ -244,7 +265,8 @@ impl Uci {
                 println!("option name Threads type spin default 1 min 1 max 256");
                 println!("option name MultiPV type spin default 1 min 1 max 218");
                 println!("option name Ponder type check default false");
-                println!("option name MoveOverhead type spin default 20 min 0 max 5000");
+                println!("option name Move Overhead type spin default 20 min 0 max 5000");
+                println!("option name Clear Hash type button");
                 println!("option name EvalFile type string default <embedded>");
                 println!("option name Style type combo default Normal var Normal var Aggressive");
                 if self.tune {
@@ -254,10 +276,7 @@ impl Uci {
                 }
                 println!("uciok");
             }
-            "ucinewgame" => {
-                self.sh.tt.clear();
-                self.pool.each(|s| s.new_game());
-            }
+            "ucinewgame" => self.forget(),
             "position" => {
                 if let Err(e) = self.position(&w[1..]) {
                     println!("info string {e}");
@@ -335,6 +354,11 @@ impl Uci {
         l
     }
 
+    fn forget(&mut self) {
+        self.sh.tt.clear();
+        self.pool.each(|s| s.new_game());
+    }
+
     fn rebuild(&mut self) {
         let old = &self.pool.main;
         let (p, mpv, ovh, hands) = (old.p.clone(), old.multipv, old.overhead, old.force_hce);
@@ -371,6 +395,7 @@ impl Uci {
             }
             ("multipv", Ok(v)) => self.pool.each(|s| s.multipv = v.clamp(1, 218) as usize),
             ("moveoverhead" | "move overhead", Ok(v)) => self.pool.each(|s| s.overhead = v.clamp(0, 5000) as u64),
+            ("clear hash", _) => self.forget(),
             ("ponder", _) => {}
             ("style", _) => {
                 let on = val.eq_ignore_ascii_case("aggressive");

@@ -75,6 +75,14 @@ impl Default for Limits {
     }
 }
 
+impl Limits {
+    /// Nothing ends such a search but the user: no clock, no number of positions, and a depth that nobody reaches.
+    pub fn is_open(&self, side: usize) -> bool {
+        let limited = self.nodes < u64::MAX || self.soft_nodes < u64::MAX || self.movetime.is_some() || self.time[side].is_some();
+        self.infinite || !limited && self.depth > 60
+    }
+}
+
 #[repr(align(64))]
 pub struct Counter(pub AtomicU64);
 

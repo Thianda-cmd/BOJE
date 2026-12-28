@@ -64,7 +64,7 @@ please tell us.
 
 ## Using it
 
-UCI options: `Hash` in MB (16), `Threads` (1), `MultiPV` (1), `Ponder` (false), `MoveOverhead`, the
+UCI options: `Hash` in MB (16), `Threads` (1), `MultiPV` (1), `Ponder` (false), `Clear Hash`, `Move Overhead`, the
 milliseconds a move needs to reach the board and come back (20), `EvalFile`, another network file, and
 `Style`, Normal or Aggressive (Normal).
 
