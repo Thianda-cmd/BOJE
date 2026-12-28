@@ -4,6 +4,8 @@ version = "18.0.0"
 edition = "2021"
 rust-version = "1.89"
 description = "BOJE, a UCI chess engine with its neural network inside"
+authors = ["Mikolaj Boje"]
+license-file = "LICENSE"
 publish = false
 
 [lib]

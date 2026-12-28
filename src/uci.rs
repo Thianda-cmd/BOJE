@@ -239,7 +239,7 @@ impl Uci {
         match w[0] {
             "uci" => {
                 println!("id name BOJE {VERSION}");
-                println!("id author the BOJE project and Claude");
+                println!("id author Mikolaj Boje and Claude");
                 println!("option name Hash type spin default 16 min 1 max 65536");
                 println!("option name Threads type spin default 1 min 1 max 256");
                 println!("option name MultiPV type spin default 1 min 1 max 218");

@@ -12,8 +12,8 @@ Clover 9.1 and Halogen 16. On the scale of their ratings in the CCRL blitz list 
 in the lists, and BOJE was built for that very computer, which has AVX-512. On processors without it
 BOJE thinks much slower (see below), so expect less there.
 
-**Who made it?** The code was written by an AI, Claude by Anthropic. A human started the project and
-gives it its direction. No code, table or network of another engine is in BOJE; the ideas that
+**Who made it?** The code was written by an AI, Claude by Anthropic. Mikolaj Boje started the
+project and gives it its direction. No code, table or network of another engine is in BOJE; the ideas that
 everybody uses, from alpha-beta search to efficiently updatable networks, were written anew.
 
 **What did it learn from?** BOJE's network was trained with data of the Leela Chess Zero project, which
@@ -79,4 +79,14 @@ answered (most chess programs can write a log), the build, your processor and sy
 
 ## Licence
 
-Not decided yet.
+BOJE is free software under the [GNU General Public License, version 3](LICENSE) or later, with the short
+additional terms in [NOTICE](NOTICE). In plain words:
+
+- You may run it, test it, analyse and play matches with it, and share it.
+- You may learn from it: from its games, its evaluations and its ideas, also to train engines and
+  networks of your own.
+- You may change it. If you pass on a changed version, or a program that contains parts of BOJE, its
+  complete source code has to be open under the same licence.
+- Credit stays: say that it is based on BOJE by Mikolaj Boje. A changed version needs a name of its own.
+
+The plain words are a help; the licence and the notice count.

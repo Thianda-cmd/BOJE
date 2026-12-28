@@ -1,0 +1,18 @@
+BOJE, a chess engine with its own neural network
+Copyright (C) 2026 Mikolaj Boje
+
+This program is free software: you can redistribute it and/or modify it under the terms of the GNU
+General Public License as published by the Free Software Foundation, either version 3 of the License,
+or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even
+the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public
+License (file LICENSE) for more details.
+
+Additional terms under section 7 of that licence:
+
+1. Credit (7 b). Keep this notice, and say "based on BOJE by Mikolaj Boje" in the documentation or the
+   "about" text of whatever you pass on that contains BOJE or parts of it.
+2. Origin (7 c). Do not present a changed version as the original. Mark it clearly as changed.
+3. Name (7 e). The name BOJE stands for this engine only. The licence gives no right to use it for
+   changed versions or for other engines, except to say what they are based on.
