@@ -1,6 +1,11 @@
-//! Attack tables. Sliding attacks use PEXT to index and PDEP to expand 16-bit
+//! Attack tables. With AVX-512, sliding attacks use PEXT to index and PDEP to expand 16-bit
 //! compressed attack sets, which keeps the whole table at 210 KB so that it
 //! leaves room in the L2 cache for the network weights.
+//!
+//! All other builds do without that table: along a line, the difference of two powers of two is
+//! just the squares from the nearest man below up to the nearest man above (a publicly known way,
+//! "obstruction difference"). The search is as fast with it, within a percent, and it needs no PEXT:
+//! AMD's processors before Zen 3 have that instruction, but take many times as long for it.
 
 use crate::types::*;
 
@@ -10,13 +15,22 @@ pub struct Tables {
     pub king: [Bb; 64],
     pub between: [[Bb; 64]; 64],
     pub line: [[Bb; 64]; 64],
+    #[cfg(all(target_feature = "avx512f", target_feature = "bmi2"))]
     bishop_mask: [Bb; 64],
+    #[cfg(all(target_feature = "avx512f", target_feature = "bmi2"))]
     rook_mask: [Bb; 64],
     bishop_ray: [Bb; 64],
     rook_ray: [Bb; 64],
+    #[cfg(all(target_feature = "avx512f", target_feature = "bmi2"))]
     bishop_off: [u32; 64],
+    #[cfg(all(target_feature = "avx512f", target_feature = "bmi2"))]
     rook_off: [u32; 64],
+    #[cfg(all(target_feature = "avx512f", target_feature = "bmi2"))]
     slider: [u16; 107_648],
+    /// The two diagonals through every square, then its file and its rank: the part with smaller
+    /// numbers and the part with larger ones, without the square itself.
+    #[cfg(not(all(target_feature = "avx512f", target_feature = "bmi2")))]
+    arms: [[[Bb; 2]; 4]; 64],
 }
 
 static mut TABLES: Tables = unsafe { std::mem::zeroed() };
@@ -26,45 +40,18 @@ pub fn t() -> &'static Tables {
     unsafe { &*std::ptr::addr_of!(TABLES) }
 }
 
-#[cfg(target_feature = "bmi2")]
+#[cfg(all(target_feature = "avx512f", target_feature = "bmi2"))]
 #[inline(always)]
 fn pext(x: u64, m: u64) -> u64 {
     unsafe { core::arch::x86_64::_pext_u64(x, m) }
 }
-#[cfg(target_feature = "bmi2")]
+#[cfg(all(target_feature = "avx512f", target_feature = "bmi2"))]
 #[inline(always)]
 fn pdep(x: u64, m: u64) -> u64 {
     unsafe { core::arch::x86_64::_pdep_u64(x, m) }
 }
-#[cfg(not(target_feature = "bmi2"))]
-#[inline]
-fn pext(x: u64, mut m: u64) -> u64 {
-    let (mut r, mut i) = (0, 0);
-    while m != 0 {
-        let b = m & m.wrapping_neg();
-        if x & b != 0 {
-            r |= 1 << i;
-        }
-        i += 1;
-        m ^= b;
-    }
-    r
-}
-#[cfg(not(target_feature = "bmi2"))]
-#[inline]
-fn pdep(x: u64, mut m: u64) -> u64 {
-    let (mut r, mut i) = (0, 0);
-    while m != 0 {
-        let b = m & m.wrapping_neg();
-        if x >> i & 1 != 0 {
-            r |= b;
-        }
-        i += 1;
-        m ^= b;
-    }
-    r
-}
 
+#[cfg(all(target_feature = "avx512f", target_feature = "bmi2"))]
 #[inline(always)]
 pub fn bishop_attacks(sq: usize, occ: Bb) -> Bb {
     let t = t();
@@ -75,6 +62,7 @@ pub fn bishop_attacks(sq: usize, occ: Bb) -> Bb {
     }
 }
 
+#[cfg(all(target_feature = "avx512f", target_feature = "bmi2"))]
 #[inline(always)]
 pub fn rook_attacks(sq: usize, occ: Bb) -> Bb {
     let t = t();
@@ -85,7 +73,36 @@ pub fn rook_attacks(sq: usize, occ: Bb) -> Bb {
     }
 }
 
-/// The men of `who` that a bishop on `sq` would attack. Looks into the big table only if
+/// What a man sees along a line, whose parts below and above his own square are given: up to and
+/// with the nearest man on each side.
+#[cfg(not(all(target_feature = "avx512f", target_feature = "bmi2")))]
+#[inline(always)]
+fn along([below, above]: &[Bb; 2], occ: Bb) -> Bb {
+    // All bits from that of the nearest man below on; all there are if there is none.
+    let from = (i64::MIN >> (below & occ | 1).leading_zeros()) as Bb;
+    let next = above & occ;
+    // Twice the nearest man above; 0 if there is none.
+    let to = (next & next.wrapping_neg()) << 1;
+    (below | above) & from.wrapping_add(to)
+}
+
+#[cfg(not(all(target_feature = "avx512f", target_feature = "bmi2")))]
+#[inline(always)]
+pub fn bishop_attacks(sq: usize, occ: Bb) -> Bb {
+    // SAFETY: squares are below 64.
+    let [a, b, _, _] = unsafe { t().arms.get_unchecked(sq) };
+    along(a, occ) | along(b, occ)
+}
+
+#[cfg(not(all(target_feature = "avx512f", target_feature = "bmi2")))]
+#[inline(always)]
+pub fn rook_attacks(sq: usize, occ: Bb) -> Bb {
+    // SAFETY: squares are below 64.
+    let [_, _, a, b] = unsafe { t().arms.get_unchecked(sq) };
+    along(a, occ) | along(b, occ)
+}
+
+/// The men of `who` that a bishop on `sq` would attack. Works the attacks out only if
 /// one of them stands on a diagonal through `sq` at all: for the square of a king and
 /// the enemy's bishops and queens that is the exception.
 #[inline(always)]
@@ -131,7 +148,7 @@ pub fn pawn_set_attacks(color: usize, pawns: Bb) -> Bb {
     }
 }
 
-fn slow_slide(sq: usize, occ: Bb, dirs: &[(i32, i32); 4], drop_edge: bool) -> Bb {
+fn slow_slide(sq: usize, occ: Bb, dirs: &[(i32, i32)], drop_edge: bool) -> Bb {
     let mut r = 0;
     for &(df, dr) in dirs {
         let (mut f, mut k) = ((sq & 7) as i32, (sq >> 3) as i32);
@@ -170,6 +187,7 @@ pub fn init() {
                 0
             }
         };
+        #[cfg(all(target_feature = "avx512f", target_feature = "bmi2"))]
         let mut off = 0usize;
         for s in 0..64 {
             tb.pawn[WHITE][s] = step(s, -1, 1) | step(s, 1, 1);
@@ -181,6 +199,16 @@ pub fn init() {
                 tb.king[s] |= step(s, *a, *b);
             }
         }
+        #[cfg(not(all(target_feature = "avx512f", target_feature = "bmi2")))]
+        for s in 0..64 {
+            tb.arms[s] = [(1, 1), (1, -1), (0, 1), (1, 0)].map(|(f, r)| {
+                let line = slow_slide(s, 0, &[(f, r), (-f, -r)], false);
+                [line & (bit(s) - 1), line & !(bit(s) - 1)]
+            });
+            tb.bishop_ray[s] = slow_slide(s, 0, &DIAG, false);
+            tb.rook_ray[s] = slow_slide(s, 0, &ORTH, false);
+        }
+        #[cfg(all(target_feature = "avx512f", target_feature = "bmi2"))]
         for (rook, dirs) in [(false, &DIAG), (true, &ORTH)] {
             for s in 0..64 {
                 let mask = slow_slide(s, 0, dirs, true);
@@ -206,6 +234,7 @@ pub fn init() {
                 off += 1 << mask.count_ones();
             }
         }
+        #[cfg(all(target_feature = "avx512f", target_feature = "bmi2"))]
         assert_eq!(off, 107_648);
         for a in 0..64 {
             for b in 0..64 {
@@ -223,4 +252,25 @@ pub fn init() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Attacks of bishops and rooks are those found square by square, for boards from empty to full.
+    #[test]
+    fn sliding_attacks_match() {
+        init();
+        let mut rng = Rng(21);
+        for i in 0..200_000 {
+            // From 1 to 8 numbers one after the other: ever fewer men, or ever more.
+            let few = (0..i % 8).fold(rng.next(), |x, _| x & rng.next());
+            let occ = if i % 16 < 8 { few } else { !few };
+            let (s, who) = (rng.below(64), rng.next());
+            let (b, r) = (slow_slide(s, occ, &DIAG, false), slow_slide(s, occ, &ORTH, false));
+            assert_eq!((bishop_attacks(s, occ), rook_attacks(s, occ)), (b, r), "{s} {occ:x}");
+            assert_eq!((bishop_hits(s, occ, who), rook_hits(s, occ, who)), (b & who, r & who), "{s} {occ:x}");
+        }
+    }
 }

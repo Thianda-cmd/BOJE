@@ -15,6 +15,19 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The processors that this code was compiled for. In the program for every PC (folder everybody)
+/// it is the name of the part.
+pub const BUILT_FOR: &str = if cfg!(all(target_feature = "avx512vbmi", target_feature = "avx512vnni")) {
+    "avx512"
+} else if cfg!(target_feature = "avx2") {
+    "avx2"
+} else if cfg!(target_feature = "sse4.2") {
+    "sse4"
+} else {
+    "plain"
+};
+
 const STACK: usize = 32 << 20;
 
 /// What the helpers have to search.
@@ -274,6 +287,7 @@ impl Uci {
                         println!("option name {n} type spin default {d} min {lo} max {hi}");
                     }
                 }
+                println!("info string code for {BUILT_FOR} processors");
                 println!("uciok");
             }
             "ucinewgame" => self.forget(),

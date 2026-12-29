@@ -118,6 +118,7 @@ struct Stack {
     /// For clamp(y, 0, 1) and for min(y * y, 1).
     w4: [[f32; 16]; 2],
     b4: f32,
+    extra: Option<&'static Vec<Extra>>,
     third: [Third; L3 / 32],
 }
 
@@ -130,25 +131,123 @@ struct Third {
     out: [f32; 32],
 }
 
-/// Packing two registers of 16-bit numbers into bytes interleaves them in units
-/// of 8. So the neurons are stored in an order that this turns into the right one:
-/// unit u of every 64 neurons in memory is unit UNITS[u] of the file.
-#[cfg(target_feature = "avx512bw")]
-const UNITS: [usize; 8] = if DEEP { [0, 2, 4, 6, 1, 3, 5, 7] } else { [0, 1, 2, 3, 4, 5, 6, 7] };
-#[cfg(not(target_feature = "avx512bw"))]
-const UNITS: [usize; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+/// The network is worked out in one of three ways: with AVX-512, if there are VBMI and VNNI (AMD since Zen 4; Intel's Ice Lake,
+/// Tiger Lake and Rocket Lake, and its servers since then); with AVX2 (module `avx2`); or by plain loops, on any processor.
+const WIDE: bool = cfg!(all(target_feature = "avx512vbmi", target_feature = "avx512vnni"));
+const AVX2: bool = cfg!(target_feature = "avx2") && !WIDE;
+/// AVX2 without VNNI has to add two products in 16 bits, see `Extra`.
+const TIGHT: bool = AVX2 && !cfg!(any(target_feature = "avxvnni", all(target_feature = "avx512vnni", target_feature = "avx512vl")));
 
-/// Where neuron j of the file is stored.
-const fn stored(j: usize) -> usize {
-    let mut u = 0;
-    while UNITS[u] != j / 8 % 8 {
-        u += 1;
+/// Instructions that pack or unpack interleave their two registers in units of 8 neurons. So the neurons are stored in an order
+/// that this turns into the right one. Input p of the second layer is found here in the sums,
+const fn in_sums(p: usize) -> usize {
+    if WIDE && DEEP {
+        p / 64 * 64 + [0, 32, 8, 40, 16, 48, 24, 56][p / 8 % 8] + p % 8
+    } else if AVX2 && DEEP {
+        p / 32 * 32 + [0, 16, 8, 24][p / 8 % 4] + p % 8
+    } else {
+        p
     }
-    j / 64 * 64 + u * 8 + j % 8
+}
+
+/// here in a row of feature weights (for AVX2, two rows are interleaved when they are added),
+const fn in_rows(p: usize) -> usize {
+    if AVX2 {
+        p
+    } else {
+        in_sums(p)
+    }
+}
+
+/// and here in a row for the last neurons: `add_facts` interleaves two of them as well.
+const fn in_facts(p: usize) -> usize {
+    if FACTS != 0 {
+        p
+    } else {
+        in_rows(p)
+    }
+}
+
+/// maddubs multiplies bytes and adds two neighbouring products in 16 bits. With inputs up to 254 there is room for two
+/// weights of the same sign only if they add up to at most 129. What a pair has beyond that is taken out of its first weight
+/// and stands in a second set of weights for the same block of inputs. `places` sees to it that few blocks need one: in the
+/// network of version 18 only those of the last neurons.
+#[repr(C, align(64))]
+struct Extra {
+    w: [[i8; 64]; KEEP],
+    block: usize,
+}
+const PAIR: i32 = 129;
+
+/// Where neuron j of the file is among the inputs of the second layer: neurons change places so that few pairs of weights are beyond
+/// `PAIR`. They may do that wherever they meet the same outputs: in their group of four, and with the groups 16, 32, ... further on.
+/// Only the last SW neurons stay among themselves, as only they have rows for the facts. `sets`: the weights of all second layers.
+fn places(sets: &[&[u8]]) -> Vec<usize> {
+    let mut groups: Vec<[usize; 4]> = (0..L1 / 4).map(|g| [4 * g, 4 * g + 1, 4 * g + 2, 4 * g + 3]).collect();
+    if TIGHT && DEEP {
+        // All weights that a neuron meets: in every set, on both sides, for every rotation.
+        let met: Vec<Vec<i16>> = (0..L1).map(|j| {
+            let at = |c: usize| (2 * ((j / 4 + 16 - c / 2) % 16) + c % 2) * L1 + j;
+            sets.iter().flat_map(|w| (0..2 * KEEP).map(move |c| w[at(c)] as i8 as i16)).collect()
+        }).collect();
+        let beyond = |a: usize, b: usize| met[a].iter().zip(&met[b]).filter(|(x, y)| (*x + *y).abs() > PAIR as i16).count();
+        let paired = |[a, b, c, d]: [usize; 4]| [[a, b, c, d], [a, c, b, d], [a, d, b, c]].map(|x| (beyond(x[0], x[1]) + beyond(x[2], x[3]), x)).into_iter().min().unwrap();
+        let mut left: Vec<usize> = groups.iter_mut().map(|x| { let n; (n, *x) = paired(*x); n }).collect();
+        let free = (L1 - SW) / 4;
+        for g in 0..free {
+            while left[g] > 0 {
+                // The exchange with another group that helps most.
+                let mut best = (0, 0, (0, [0; 4]), (0, [0; 4]));
+                for h in (g % 16..free).step_by(16).filter(|&h| h != g) {
+                    for k in 0..16 {
+                        let (mut x, mut y) = (groups[g], groups[h]);
+                        std::mem::swap(&mut x[k / 4], &mut y[k % 4]);
+                        let (x, y) = (paired(x), paired(y));
+                        let gain = (left[g] + left[h]).saturating_sub(x.0 + y.0);
+                        if gain > best.0 {
+                            best = (gain, h, x, y);
+                        }
+                    }
+                }
+                let (gain, h, x, y) = best;
+                if gain == 0 {
+                    break;
+                }
+                (left[g], groups[g]) = x;
+                (left[h], groups[h]) = y;
+            }
+        }
+    }
+    let mut to = vec![0; L1];
+    for (at, j) in groups.into_iter().flatten().enumerate() {
+        to[j] = at;
+    }
+    to
+}
+
+/// Makes all pairs of weights fit, see `Extra`.
+fn split(w2: &mut [[i8; 64]]) -> Option<&'static Vec<Extra>> {
+    let mut extra = Vec::new();
+    for (block, rows) in w2.chunks_exact_mut(KEEP).enumerate().filter(|_| TIGHT) {
+        let mut e = Extra { w: [[0; 64]; KEEP], block };
+        for (w, more) in rows.iter_mut().zip(&mut e.w) {
+            for k in (0..64).step_by(2) {
+                let both = w[k] as i32 + w[k + 1] as i32;
+                let over = both - both.clamp(-PAIR, PAIR);
+                w[k] = (w[k] as i32 - over) as i8;
+                more[k] = over as i8;
+            }
+        }
+        if e.w.as_flattened().iter().any(|&x| x != 0) {
+            extra.push(e);
+        }
+    }
+    (!extra.is_empty()).then(|| &*Box::leak(Box::new(extra)))
 }
 
 static mut NET: *const Net = std::ptr::null();
-static EMBEDDED: &[u8] = include_bytes!(env!("BOJE_NET_FILE"));
+/// The network inside this program. Built with BOJE_STUB=1 there is none.
+pub static EMBEDDED: &[u8] = include_bytes!(env!("BOJE_NET_FILE"));
 
 /// The network that new searchers start with, if there is one.
 pub fn default_net() -> Option<&'static Net> {
@@ -187,9 +286,9 @@ impl Net {
         self.second = [u16::MAX; 6];
         for k in 0..12 {
             let none = std::mem::replace(&mut self.state_w[first + 10 * k].0, [0; SW]);
-            for (j, &x) in none.iter().enumerate() {
-                let b = &mut self.ft_b[L1 - SW + stored(j)];
-                *b = b.wrapping_add(x as i16);
+            for p in 0..SW {
+                let b = &mut self.ft_b[L1 - SW + in_sums(p)];
+                *b = b.wrapping_add(none[in_facts(p)] as i16);
             }
             for number in (1..10).rev() {
                 let r = first + 10 * k + number;
@@ -255,6 +354,7 @@ pub fn load_bytes(b: &[u8]) -> Result<&'static Net, String> {
     if n.bucket.iter().any(|&x| x as usize >= KING_BUCKETS) {
         return Err("king bucket map out of range".into());
     }
+    let place = places(&b[need - behind..need].chunks_exact(behind / OUT_BUCKETS).collect::<Vec<_>>());
     let mut o = 128;
     let mut take = |bytes: usize| {
         o += bytes;
@@ -265,26 +365,28 @@ pub fn load_bytes(b: &[u8]) -> Result<&'static Net, String> {
         let to = unsafe { std::slice::from_raw_parts_mut(r.as_mut_ptr() as *mut u8, std::mem::size_of::<FtRow>()) };
         let size = to.len() / L1;
         for (j, x) in take(to.len()).chunks_exact(size).enumerate() {
-            to[stored(j) * size..][..size].copy_from_slice(x);
+            to[in_rows(place[j]) * size..][..size].copy_from_slice(x);
+        }
+        if AVX2 && DEEP {
+            // 128 more, so that they count as bytes without a sign: see `avx2::two_rows`.
+            to.iter_mut().for_each(|x| *x ^= 128);
         }
     }
-    let mut i16s = |dst: &mut [i16], place: fn(usize) -> usize| {
+    let mut i16s = |dst: &mut [i16], place: &dyn Fn(usize) -> usize| {
         for (j, x) in take(2 * dst.len()).chunks_exact(2).enumerate() {
             dst[place(j)] = i16::from_le_bytes([x[0], x[1]]);
         }
     };
-    i16s(&mut n.ft_b, stored);
+    i16s(&mut n.ft_b, &|j| in_sums(place[j]));
     for r in n.out_w.iter_mut() {
-        i16s(r, |j| j);
+        i16s(r, &|j| j);
     }
     if SW > 0 {
         let rows: Vec<&[u8]> = (0..facts::in_file(given | facts::STATE)).map(|_| take(SW)).collect();
         for (r, parts) in n.state_w.iter_mut().zip(facts::parts(given, FACTS)) {
             for part in parts.into_iter().flatten() {
                 for (j, x) in rows[part].iter().enumerate() {
-                    // `add_facts` interleaves two rows, which brings the order of the
-                    // file into that of the accumulators.
-                    let d = &mut r.0[if FACTS != 0 { j } else { stored(j) }];
+                    let d = &mut r.0[in_facts(place[L1 - SW + j] + SW - L1)];
                     *d = d.checked_add(*x as i8).ok_or("the two rows for the state of a man add up to more than a byte")?;
                 }
             }
@@ -314,11 +416,13 @@ pub fn load_bytes(b: &[u8]) -> Result<&'static Net, String> {
             let (i, j) = (at / (2 * L1), at % (2 * L1));
             let r = (j / 4 + 16 - i) % 16;
             if r < KEEP {
-                s.w2[j / 64 * KEEP + r][j % 64] = *x as i8;
+                let p = j / L1 * L1 + place[j % L1];
+                s.w2[p / 64 * KEEP + r][p % 64] = *x as i8;
             } else if *x != 0 {
                 return Err("the second layer has weights outside its rotations".into());
             }
         }
+        s.extra = split(&mut s.w2);
         let [w4a, w4b] = &mut s.w4;
         let mut floats = |part: &mut [f32]| {
             let bytes = take(4 * part.len());
@@ -403,6 +507,8 @@ struct Slot {
     n_sub: u8,
 }
 
+// One sum kept per king area and side, so that a king's walk need not add up everything anew: an idea of
+// Finn Eggers (Koivisto).
 #[derive(Clone, Copy)]
 struct Cache {
     acc: Acc,
@@ -469,6 +575,10 @@ pub struct NnState {
 
 #[inline(always)]
 fn upd<const A: usize, const S: usize>(dst: &mut Acc, src: &Acc, add: [&FtRow; A], sub: [&FtRow; S]) {
+    #[cfg(all(target_feature = "avx2", not(all(target_feature = "avx512vbmi", target_feature = "avx512vnni"))))]
+    if DEEP {
+        return avx2::upd(dst, src, add, sub);
+    }
     for i in 0..L1 {
         let mut v = src.0[i];
         for a in add {
@@ -483,7 +593,7 @@ fn upd<const A: usize, const S: usize>(dst: &mut Acc, src: &Acc, add: [&FtRow; A
 
 /// acc += rows of `add` - rows of `sub`, and `to` = acc. Some registers at a time, so
 /// that a piece of the numbers stays in them until all its rows are added.
-#[cfg(target_feature = "avx512bw")]
+#[cfg(all(target_feature = "avx512vbmi", target_feature = "avx512vnni"))]
 #[inline(always)]
 fn apply(acc: &mut Acc, to: &mut Acc, w: &[FtRow], add: &[usize], sub: &[usize]) {
     use core::arch::x86_64::*;
@@ -521,9 +631,13 @@ fn apply(acc: &mut Acc, to: &mut Acc, w: &[FtRow], add: &[usize], sub: &[usize])
     }
 }
 
-#[cfg(not(target_feature = "avx512bw"))]
+#[cfg(not(all(target_feature = "avx512vbmi", target_feature = "avx512vnni")))]
 #[inline(always)]
 fn apply(acc: &mut Acc, to: &mut Acc, w: &[FtRow], add: &[usize], sub: &[usize]) {
+    #[cfg(target_feature = "avx2")]
+    if DEEP {
+        return avx2::apply(acc, to, w, add, sub);
+    }
     for &f in add {
         let a = *acc;
         upd(acc, &a, [&w[f]], []);
@@ -938,7 +1052,7 @@ fn state_rows(p: &Position, view: &[View; 2], hit: &[Bb; 4], kept: Bb) -> [[u16;
     out
 }
 
-#[cfg(target_feature = "avx512bw")]
+#[cfg(all(target_feature = "avx512vbmi", target_feature = "avx512vnni"))]
 #[cfg_attr(feature = "prof", inline(never))]
 #[cfg_attr(not(feature = "prof"), inline(always))]
 fn add_rows(n: &Net, acc: [&[i16; SW]; 2], rows: [&[u16; 32]; 2], count: usize) -> Tail {
@@ -971,7 +1085,10 @@ fn add_rows(n: &Net, acc: [&[i16; SW]; 2], rows: [&[u16; 32]; 2], count: usize) 
     out
 }
 
-#[cfg(not(target_feature = "avx512bw"))]
+#[cfg(all(target_feature = "avx2", not(all(target_feature = "avx512vbmi", target_feature = "avx512vnni"))))]
+use avx2::{add_facts, add_rows};
+
+#[cfg(not(target_feature = "avx2"))]
 #[inline(always)]
 fn add_rows(n: &Net, acc: [&[i16; SW]; 2], rows: [&[u16; 32]; 2], count: usize) -> Tail {
     let mut out = Tail([*acc[0], *acc[1]]);
@@ -997,7 +1114,7 @@ impl Slot {
 /// two or four rows at a time: their bytes are interleaved, and one instruction adds
 /// neighbours to 16-bit numbers. Interleaving works within 128-bit parts, so the
 /// lower halves of the parts come out first, just as the accumulators are stored.
-#[cfg(target_feature = "avx512bw")]
+#[cfg(all(target_feature = "avx512vbmi", target_feature = "avx512vnni"))]
 #[cfg_attr(feature = "prof", inline(never))]
 #[cfg_attr(not(feature = "prof"), inline(always))]
 fn add_facts(n: &Net, acc: [&[i16; SW]; 2], rows: &mut Rows, us: usize) -> Tail {
@@ -1052,7 +1169,7 @@ fn add_facts(n: &Net, acc: [&[i16; SW]; 2], rows: &mut Rows, us: usize) -> Tail 
     out
 }
 
-#[cfg(not(target_feature = "avx512bw"))]
+#[cfg(not(target_feature = "avx2"))]
 #[inline(always)]
 fn add_facts(n: &Net, acc: [&[i16; SW]; 2], rows: &mut Rows, us: usize) -> Tail {
     add_facts_plain(n, acc, rows, us)
@@ -1068,9 +1185,9 @@ fn add_facts_plain(n: &Net, acc: [&[i16; SW]; 2], rows: &Rows, us: usize) -> Tai
                 *d = d.wrapping_add(w as i16);
             }
         }
-        for j in 0..SW {
-            let at = stored(j);
-            out.0[side][at] = acc[side][at].wrapping_add(sum[j]);
+        for p in 0..SW {
+            let at = in_sums(p);
+            out.0[side][at] = acc[side][at].wrapping_add(sum[in_facts(p)]);
         }
     }
     out
@@ -1106,7 +1223,7 @@ fn pack(a: core::arch::x86_64::__m512i, b: core::arch::x86_64::__m512i) -> core:
 }
 
 /// Repeats a statement for r = 0 .. KEEP, with r a constant.
-#[cfg(all(target_feature = "avx512vbmi", target_feature = "avx512vnni"))]
+#[cfg(target_feature = "avx2")]
 macro_rules! each_rotation {
     ($r:ident => $body:expr) => { each_rotation!(@ $r $body, 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) };
     (@ $r:ident $body:expr, $($k:literal)*) => { $( { const $r: usize = $k; if $r < KEEP { $body; } } )* };
@@ -1185,7 +1302,10 @@ fn second_layer(acc: [&[i16; L1]; 2], tail: &Tail, s: &Stack) -> i32 {
     }
 }
 
-#[cfg(not(all(target_feature = "avx512vbmi", target_feature = "avx512vnni")))]
+#[cfg(all(target_feature = "avx2", not(all(target_feature = "avx512vbmi", target_feature = "avx512vnni"))))]
+use avx2::second_layer;
+
+#[cfg(not(target_feature = "avx2"))]
 #[cfg_attr(feature = "prof", inline(never))]
 #[cfg_attr(not(feature = "prof"), inline(always))]
 fn second_layer(acc: [&[i16; L1]; 2], tail: &Tail, s: &Stack) -> i32 {
@@ -1195,13 +1315,21 @@ fn second_layer(acc: [&[i16; L1]; 2], tail: &Tail, s: &Stack) -> i32 {
 /// The same for any processor, written so that compilers can use what it has.
 fn second_layer_plain(acc: [&[i16; L1]; 2], tail: &Tail, s: &Stack) -> i32 {
     let mut part = [[0i32; 16]; KEEP];
-    for (side, acc) in acc.into_iter().enumerate() {
-        for i in (0..L1).step_by(64) {
-            let a = if i < L1 - SW { &acc[i..i + 64] } else { &tail.0[side][i + SW - L1..][..64] };
-            let x = squares(a.try_into().unwrap());
-            for (r, part) in part.iter_mut().enumerate() {
-                add_products(part, &x, &s.w2[(side * L1 + i) / 64 * KEEP + r]);
-            }
+    let inputs = |block: usize| {
+        let (side, i) = (block * 64 / L1, block * 64 % L1);
+        let a = if i < L1 - SW { &acc[side][i..i + 64] } else { &tail.0[side][i + SW - L1..][..64] };
+        squares(a.try_into().unwrap())
+    };
+    for block in 0..BLOCKS {
+        let x = inputs(block);
+        for (r, part) in part.iter_mut().enumerate() {
+            add_products(part, &x, &s.w2[block * KEEP + r]);
+        }
+    }
+    for e in s.extra.into_iter().flatten() {
+        let x = inputs(e.block);
+        for (part, w) in part.iter_mut().zip(&e.w) {
+            add_products(part, &x, w);
         }
     }
     let mut sum = [0i32; 16];
@@ -1240,16 +1368,14 @@ fn second_layer_plain(acc: [&[i16; L1]; 2], tail: &Tail, s: &Stack) -> i32 {
     ((t[0] + s.b4) * SCALE as f32) as i32
 }
 
-/// (v * v + 128) >> 8 with v = clamp(a, 0, 255), in the order of the file.
+/// (v * v + 128) >> 8 with v = clamp(a, 0, 255), in the order of the weights of the second layer.
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
 fn squares(a: &[i16; 64]) -> [i16; 64] {
     let mut x = [0i16; 64];
-    for u in 0..8 {
-        for k in 0..8 {
-            let v = a[8 * u + k].clamp(0, 255) as u16;
-            x[8 * UNITS[u] + k] = (v * v + 128 >> 8) as i16;
-        }
+    for (p, x) in x.iter_mut().enumerate() {
+        let v = a[in_sums(p)].clamp(0, 255) as u16;
+        *x = (v * v + 128 >> 8) as i16;
     }
     x
 }
@@ -1299,6 +1425,459 @@ fn add_products(to: &mut [i32; 16], x: &[i16; 64], w: &[i8; 64]) {
             let s = i32x4_add(i32x4_shuffle::<0, 2, 4, 6>(a, b), i32x4_shuffle::<1, 3, 5, 7>(a, b));
             let to = to.as_mut_ptr().add(4 * i) as *mut v128;
             v128_store(to, i32x4_add(v128_load(to), s));
+        }
+    }
+}
+
+/// The network on processors that have AVX2 but not the parts of AVX-512 used above: Intel's since 2013 (Haswell) but for those named
+/// at `WIDE`, so also its home processors since the 12th generation; AMD's before Zen 4. Registers have half the size and there are 16
+/// of them. All results are the same, bit by bit.
+#[cfg(all(target_feature = "avx2", not(all(target_feature = "avx512vbmi", target_feature = "avx512vnni"))))]
+mod avx2 {
+    use super::*;
+    use core::arch::x86_64::*;
+    use core::mem::MaybeUninit;
+
+    /// A row of zeros, see `two_rows`.
+    #[inline(always)]
+    fn empty() -> __m256i {
+        // SAFETY: AVX2 is there, as for everything in this module.
+        unsafe { _mm256_set1_epi8(-128) }
+    }
+
+    /// What `two_rows` does with x and y: x - y or y - x.
+    #[inline(always)]
+    fn signs(x: i8, y: i8) -> __m256i {
+        unsafe { _mm256_set1_epi16(i16::from_le_bytes([x as u8, y as u8])) }
+    }
+
+    /// Adds the difference of x and y to 32 sums in two registers. x and y are rows of feature weights, which are stored with 128
+    /// more than they are worth (so 128 itself is an empty row). Interleaving works within the 128-bit halves; the sums are
+    /// kept in the order that this gives.
+    #[inline(always)]
+    unsafe fn two_rows(to: &mut [__m256i], x: __m256i, y: __m256i, signs: __m256i) {
+        to[0] = _mm256_add_epi16(to[0], _mm256_maddubs_epi16(_mm256_unpacklo_epi8(x, y), signs));
+        to[1] = _mm256_add_epi16(to[1], _mm256_maddubs_epi16(_mm256_unpackhi_epi8(x, y), signs));
+    }
+
+    #[inline(always)]
+    pub fn upd<const A: usize, const S: usize>(dst: &mut Acc, src: &Acc, add: [&FtRow; A], sub: [&FtRow; S]) {
+        // SAFETY: every read and write stays inside rows and sums of L1 numbers.
+        unsafe {
+            for at in (0..L1).step_by(32) {
+                let from = src.0.as_ptr().add(at) as *const __m256i;
+                let mut v = [_mm256_load_si256(from), _mm256_load_si256(from.add(1))];
+                let row = |r: &FtRow| _mm256_loadu_si256((r.as_ptr() as *const u8).add(at) as *const _);
+                for i in 0..A.min(S) {
+                    two_rows(&mut v, row(add[i]), row(sub[i]), signs(1, -1));
+                }
+                for a in &add[A.min(S)..] {
+                    two_rows(&mut v, row(a), empty(), signs(1, -1));
+                }
+                for s in &sub[A.min(S)..] {
+                    two_rows(&mut v, row(s), empty(), signs(-1, 1));
+                }
+                let to = dst.0.as_mut_ptr().add(at) as *mut __m256i;
+                _mm256_store_si256(to, v[0]);
+                _mm256_store_si256(to.add(1), v[1]);
+            }
+        }
+    }
+
+    /// Some registers at a time, so that a piece of the sums stays in them until all its rows are added.
+    #[inline(always)]
+    pub fn apply(acc: &mut Acc, to: &mut Acc, w: &[FtRow], add: &[usize], sub: &[usize]) {
+        const REGS: usize = if L1 % 128 == 0 { 8 } else { 4 };
+        let pairs = add.len().min(sub.len());
+        // What is left over is all of one kind.
+        let (rest, sign) = if add.len() > pairs { (&add[pairs..], signs(1, -1)) } else { (&sub[pairs..], signs(-1, 1)) };
+        // SAFETY: every read and write stays inside rows and sums of L1 numbers.
+        unsafe {
+            for at in (0..L1).step_by(16 * REGS) {
+                let row = |f: usize, k: usize| _mm256_loadu_si256((w[f].as_ptr() as *const u8).add(at + 16 * k) as *const _);
+                let mut v = [_mm256_setzero_si256(); REGS];
+                for k in 0..REGS {
+                    v[k] = _mm256_load_si256(acc.0.as_ptr().add(at + 16 * k) as *const _);
+                }
+                for (&a, &s) in add.iter().zip(sub) {
+                    for k in (0..REGS).step_by(2) {
+                        two_rows(&mut v[k..k + 2], row(a, k), row(s, k), signs(1, -1));
+                    }
+                }
+                for &f in rest {
+                    for k in (0..REGS).step_by(2) {
+                        two_rows(&mut v[k..k + 2], row(f, k), empty(), sign);
+                    }
+                }
+                for k in 0..REGS {
+                    _mm256_store_si256(acc.0.as_mut_ptr().add(at + 16 * k) as *mut _, v[k]);
+                    _mm256_store_si256(to.0.as_mut_ptr().add(at + 16 * k) as *mut _, v[k]);
+                }
+            }
+        }
+    }
+
+    /// The ends of both accumulators (side to move first) and what `rows` adds to them: from number `wide` on four rows at a time, whose
+    /// weights are at most 63, before that two. Both lists go on with three empty rows.
+    #[inline(always)]
+    fn add_lists(n: &Net, acc: [&[i16; SW]; 2], rows: [&[u16]; 2], wide: usize, count: usize) -> Tail {
+        let mut out = MaybeUninit::<Tail>::uninit();
+        // SAFETY: at most three rows behind the first `count` are read; all numbers of rows are inside the table, whose
+        // rows have SW bytes. All of `out` is written.
+        unsafe {
+            let to = out.as_mut_ptr() as *mut __m256i;
+            for block in 0..SW / 64 {
+                let mut v = [0, 1].map(|side: usize| [0, 1, 2, 3].map(|k| _mm256_loadu_si256((acc[side].as_ptr() as *const __m256i).add(4 * block + k))));
+                let load = |side: usize, i: usize, k: usize| {
+                    let r = *rows[side].get_unchecked(i) as usize;
+                    _mm256_load_si256((n.state_w.as_ptr().add(r) as *const __m256i).add(2 * block + k))
+                };
+                let mut i = 0;
+                while i < wide {
+                    for side in 0..2 {
+                        for k in 0..2 {
+                            two_facts(&mut v[side][2 * k..], load(side, i, k), load(side, i + 1, k));
+                        }
+                    }
+                    i += 2;
+                }
+                while i < count {
+                    for side in 0..2 {
+                        for k in 0..2 {
+                            let two = |i: usize| _mm256_add_epi8(load(side, i, k), load(side, i + 1, k));
+                            two_facts(&mut v[side][2 * k..], two(i), two(i + 2));
+                        }
+                    }
+                    i += 4;
+                }
+                for side in 0..2 {
+                    for k in 0..4 {
+                        _mm256_store_si256(to.add(side * SW / 16 + 4 * block + k), v[side][k]);
+                    }
+                }
+            }
+            out.assume_init()
+        }
+    }
+
+    /// Adds x + y, bytes with a sign, in the same way.
+    #[inline(always)]
+    unsafe fn two_facts(to: &mut [__m256i], x: __m256i, y: __m256i) {
+        let ones = _mm256_set1_epi8(1);
+        to[0] = _mm256_add_epi16(to[0], _mm256_maddubs_epi16(ones, _mm256_unpacklo_epi8(x, y)));
+        to[1] = _mm256_add_epi16(to[1], _mm256_maddubs_epi16(ones, _mm256_unpackhi_epi8(x, y)));
+    }
+
+    #[cfg_attr(feature = "prof", inline(never))]
+    #[cfg_attr(not(feature = "prof"), inline(always))]
+    pub fn add_facts(n: &Net, acc: [&[i16; SW]; 2], rows: &mut Rows, us: usize) -> Tail {
+        let count = rows.n;
+        for list in rows.row.iter_mut() {
+            for x in &mut list[count..count + 3] {
+                *x = LAST_ROWS as u16;
+            }
+        }
+        add_lists(n, acc, [&rows.row[us], &rows.row[us ^ 1]], if n.small { rows.wide } else { count }, count)
+    }
+
+    /// Row 0 is empty, and there are at most 30 others.
+    #[inline(always)]
+    pub fn add_rows(n: &Net, acc: [&[i16; SW]; 2], rows: [&[u16; 32]; 2], count: usize) -> Tail {
+        add_lists(n, acc, [rows[0], rows[1]], count, count)
+    }
+
+    /// Two registers of 16-bit numbers as bytes, clamped to 0 .. 255; in assembly for the same reason as the wide `pack`:
+    /// four needless instructions otherwise.
+    #[inline(always)]
+    unsafe fn pack(a: __m256i, b: __m256i) -> __m256i {
+        let x;
+        core::arch::asm!("vpackuswb {0}, {1}, {2}", out(ymm_reg) x, in(ymm_reg) a, in(ymm_reg) b, options(pure, nomem, nostack, preserves_flags));
+        x
+    }
+
+    /// (v * v + 128) >> 8 with v = clamp(sum, 0, 255) for 32 sums, as bytes. The first packing clamps, the second one brings
+    /// back together what is taken apart for the squares: mulhrs(v, 128 * v) = (128 * v * v + 2^14) >> 15.
+    #[inline(always)]
+    unsafe fn activate(a: __m256i, b: __m256i) -> __m256i {
+        let v = pack(a, b);
+        let square = |v: __m256i| _mm256_mulhrs_epi16(v, _mm256_slli_epi16::<7>(v));
+        let zero = _mm256_setzero_si256();
+        pack(square(_mm256_unpacklo_epi8(v, zero)), square(_mm256_unpackhi_epi8(v, zero)))
+    }
+
+    /// Adds the products of four neighbours each.
+    #[inline(always)]
+    unsafe fn products(sum: __m256i, x: __m256i, w: __m256i) -> __m256i {
+        #[cfg(target_feature = "avxvnni")]
+        return _mm256_dpbusd_avx_epi32(sum, x, w);
+        #[cfg(all(not(target_feature = "avxvnni"), target_feature = "avx512vnni", target_feature = "avx512vl"))]
+        return _mm256_dpbusd_epi32(sum, x, w);
+        #[cfg(not(any(target_feature = "avxvnni", all(target_feature = "avx512vnni", target_feature = "avx512vl"))))]
+        _mm256_add_epi32(sum, _mm256_madd_epi16(_mm256_maddubs_epi16(x, w), _mm256_set1_epi16(1)))
+    }
+
+    /// Lane (i + r) % 16 of the numbers goes to lane i.
+    #[inline(always)]
+    unsafe fn rotate(x: [__m256i; 2], r: usize) -> [__m256i; 2] {
+        let lanes: [i32; 8] = core::array::from_fn(|i| ((i + r) % 8) as i32);
+        let over: [i32; 8] = core::array::from_fn(|i| -((i + r % 8 >= 8) as i32));
+        let (lanes, over) = (_mm256_loadu_si256(lanes.as_ptr() as *const _), _mm256_loadu_si256(over.as_ptr() as *const _));
+        let a = _mm256_permutevar8x32_epi32(x[r / 8 % 2], lanes);
+        let b = _mm256_permutevar8x32_epi32(x[(r / 8 + 1) % 2], lanes);
+        [_mm256_blendv_epi8(a, b, over), _mm256_blendv_epi8(b, a, over)]
+    }
+
+    #[cfg_attr(feature = "prof", inline(never))]
+    #[cfg_attr(not(feature = "prof"), inline(always))]
+    pub fn second_layer(acc: [&[i16; L1]; 2], tail: &Tail, s: &Stack) -> i32 {
+        // SAFETY: all reads stay inside the arrays.
+        unsafe {
+            let mut part = [[_mm256_setzero_si256(); 2]; 16];
+            // Multiplies the inputs of a block of 64 with KEEP rows of weights.
+            let mut add = |block: usize, w: *const [i8; 64]| {
+                let (side, i) = (block * 64 / L1, block * 64 % L1);
+                let sums = if i < L1 - SW { acc[side].as_ptr() } else { tail.0[side].as_ptr().wrapping_sub(L1 - SW) };
+                let get = |o: usize| _mm256_loadu_si256(sums.wrapping_add(o) as *const _);
+                for k in 0..2 {
+                    let x = activate(get(i + 32 * k), get(i + 32 * k + 16));
+                    each_rotation!(R => part[R][k] = products(part[R][k], x, _mm256_load_si256((w.add(R) as *const __m256i).add(k))));
+                }
+            };
+            for block in 0..BLOCKS {
+                add(block, s.w2.as_ptr().add(block * KEEP));
+            }
+            for e in s.extra.into_iter().flatten() {
+                add(e.block, e.w.as_ptr());
+            }
+            let mut sum = part[0];
+            each_rotation!(R => if R > 0 {
+                let p = rotate(part[R], R);
+                sum = [_mm256_add_epi32(sum[0], p[0]), _mm256_add_epi32(sum[1], p[1])];
+            });
+            let one = _mm256_set1_ps(1.0);
+            let zero = _mm256_setzero_ps();
+            let (mut clipped, mut square, mut t) = ([zero; 2], [zero; 2], [zero; 2]);
+            for k in 0..2 {
+                let y = _mm256_mul_ps(_mm256_cvtepi32_ps(sum[k]), _mm256_load_ps(s.s2.as_ptr().add(8 * k)));
+                let y = _mm256_add_ps(y, _mm256_loadu_ps(s.b2.as_ptr().add(8 * k)));
+                clipped[k] = _mm256_min_ps(_mm256_max_ps(y, zero), one);
+                square[k] = _mm256_min_ps(_mm256_mul_ps(y, y), one);
+            }
+            if L3 > 0 {
+                let x: [f32; 32] = core::mem::transmute([clipped, square]);
+                for l in s.third.iter() {
+                    // Four partial sums as in `second_layer` for AVX-512, for eight neurons at a time.
+                    for k in 0..4 {
+                        let mut part = [zero; 4];
+                        for (j, (x, w)) in x.iter().zip(&l.w).enumerate() {
+                            part[j % 4] = _mm256_add_ps(part[j % 4], _mm256_mul_ps(_mm256_set1_ps(*x), _mm256_loadu_ps(w.as_ptr().add(8 * k))));
+                        }
+                        let sum = _mm256_add_ps(_mm256_add_ps(part[0], part[1]), _mm256_add_ps(part[2], part[3]));
+                        let z = _mm256_add_ps(_mm256_loadu_ps(l.b.as_ptr().add(8 * k)), sum);
+                        let z = _mm256_min_ps(_mm256_max_ps(z, zero), one);
+                        t[k % 2] = _mm256_add_ps(t[k % 2], _mm256_mul_ps(z, _mm256_loadu_ps(l.out.as_ptr().add(8 * k))));
+                    }
+                }
+            }
+            for k in 0..2 {
+                let low = _mm256_mul_ps(clipped[k], _mm256_loadu_ps(s.w4[0].as_ptr().add(8 * k)));
+                t[k] = if L3 > 0 { _mm256_add_ps(t[k], low) } else { low };
+                t[k] = _mm256_add_ps(t[k], _mm256_mul_ps(square[k], _mm256_loadu_ps(s.w4[1].as_ptr().add(8 * k))));
+            }
+            let t = _mm256_add_ps(t[0], t[1]);
+            let t = _mm_add_ps(_mm256_castps256_ps128(t), _mm256_extractf128_ps::<1>(t));
+            let t = _mm_add_ps(t, _mm_movehl_ps(t, t));
+            let t = _mm_cvtss_f32(t) + _mm_cvtss_f32(_mm_movehdup_ps(t));
+            ((t + s.b4) * SCALE as f32) as i32
+        }
+    }
+}
+
+/// The routines of this build, whichever they are, against plain sums over the neurons in the order of the file: on random numbers, and on
+/// the largest and smallest ones, where 8 and 16 bits overflow if anything does.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A number from -most - 1 to most; in every second set only the extremes and zero, or only one of the extremes.
+    fn pick(rng: &mut Rng, set: usize, most: i32) -> i32 {
+        match set % 4 {
+            0 | 2 => rng.below(2 * most as usize + 2) as i32 - most - 1,
+            1 => [-most - 1, -most, 0, most][rng.below(4)],
+            _ => if set % 8 == 3 { most } else { -most - 1 },
+        }
+    }
+
+    fn sums(mut next: impl FnMut() -> i32) -> Box<Acc> {
+        Box::new(Acc(core::array::from_fn(|_| next() as i16)))
+    }
+
+    #[test]
+    fn rows_are_added_and_taken_away() {
+        if !DEEP {
+            return;
+        }
+        let mut rng = Rng(7);
+        for set in 0..64 {
+            // By neuron of the file, and as `load_bytes` stores them.
+            let file: Vec<Vec<i32>> = (0..64).map(|_| (0..L1).map(|_| pick(&mut rng, set, 127)).collect()).collect();
+            let mut w: Vec<FtRow> = unsafe { vec![std::mem::zeroed(); 64] };
+            for (r, f) in w.iter_mut().zip(&file) {
+                let r = r.as_mut_ptr() as *mut u8;
+                (0..L1).for_each(|p| unsafe { *r.add(in_rows(p)) = f[p] as u8 ^ if AVX2 { 128 } else { 0 } });
+            }
+            let old = sums(|| pick(&mut rng, set / 4, 32767));
+            let check = |new: &Acc, add: &[usize], sub: &[usize]| for p in 0..L1 {
+                let want = old.0[in_sums(p)] as i32 + add.iter().map(|&r| file[r][p]).sum::<i32>() - sub.iter().map(|&r| file[r][p]).sum::<i32>();
+                assert_eq!(new.0[in_sums(p)], want as i16, "set {set}, neuron {p}, {} rows added, {} taken away", add.len(), sub.len());
+            };
+            let mut new = sums(|| 0);
+            upd(&mut new, &old, [&w[1]], [&w[2]]);
+            check(&new, &[1], &[2]);
+            upd(&mut new, &old, [&w[3]], [&w[4], &w[5]]);
+            check(&new, &[3], &[4, 5]);
+            upd(&mut new, &old, [&w[6], &w[7]], [&w[8], &w[9]]);
+            check(&new, &[6, 7], &[8, 9]);
+            let (a, b) = (rng.below(33), rng.below(33));
+            let list = |n: usize, from: usize| (from..from + n).collect::<Vec<_>>();
+            for (add, sub) in [(list(a, 0), list(b, 32)), (list(a, 0), vec![]), (vec![], list(b, 32)), (list(a, 0), list(a, 32))] {
+                let (mut kept, mut to) = (old.clone(), sums(|| 0));
+                apply(&mut kept, &mut to, &w, &add, &sub);
+                check(&kept, &add, &sub);
+                check(&to, &add, &sub);
+            }
+        }
+    }
+
+    #[test]
+    fn facts_are_added() {
+        if SW == 0 {
+            return;
+        }
+        let mut rng = Rng(8);
+        let mut n: Box<Net> = zeroed_box();
+        for set in 0..64 {
+            // In the first half of the table any weights, behind it such as may be added in fours.
+            let half = LAST_ROWS / 2;
+            for r in 0..200 {
+                n.state_w[r].0 = core::array::from_fn(|_| pick(&mut rng, set, 127) as i8);
+                n.state_w[half + r].0 = core::array::from_fn(|_| pick(&mut rng, set, 63).max(-63) as i8);
+            }
+            n.small = set % 3 > 0;
+            let acc = [0, 1].map(|_| core::array::from_fn(|_| pick(&mut rng, set / 4, 32767) as i16));
+            let acc: [&[i16; SW]; 2] = [&acc[0], &acc[1]];
+            let mut rows = Rows::new();
+            rows.n = rng.below(facts::MOST - 3);
+            rows.wide = if n.small { rng.below(rows.n / 2 + 1) * 2 } else { 0 };
+            for side in 0..2 {
+                for i in 0..rows.n {
+                    rows.row[side][i] = (rng.below(200) + if n.small && i >= rows.wide { half } else { 0 }) as u16;
+                }
+            }
+            let us = set / 2 % 2;
+            // (Programs without facts do not use this one, and keep the rows in another order.)
+            if FACTS != 0 {
+                let want = add_facts_plain(&n, acc, &rows, us);
+                assert!(add_facts(&n, acc, &mut rows, us).0 == want.0, "set {set}, {} rows, {} of them wide", rows.n, rows.wide);
+            }
+            // The attacked men of older networks: at most 30, behind them row 0, which is empty.
+            n.state_w[0].0 = [0; SW];
+            let count = rng.below(31);
+            let list = [0, 1].map(|_| core::array::from_fn(|i| if i < count { rng.below(200) as u16 } else { 0 }));
+            let got = add_rows(&n, acc, [&list[0], &list[1]], count);
+            for side in 0..2 {
+                for p in 0..SW {
+                    let want = acc[side][in_sums(p)] as i32 + list[side].iter().map(|&r| n.state_w[r as usize].0[if WIDE { in_sums(p) } else { p }] as i32).sum::<i32>();
+                    assert_eq!(got.0[side][in_sums(p)], want as i16, "set {set}, neuron {p}, {count} men");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn second_layer_is_exact() {
+        if !DEEP {
+            return;
+        }
+        let mut rng = Rng(9);
+        let mut s: Box<Stack> = zeroed_box();
+        for set in 0..400 {
+            // Weights: any, extremes, all as large as can be; every fifth time pairs around the limit of 16 bits.
+            s.w2.as_flattened_mut().iter_mut().for_each(|w| *w = pick(&mut rng, set, 127) as i8);
+            if set % 5 == 0 {
+                for pair in s.w2.as_flattened_mut().chunks_exact_mut(2) {
+                    let (a, sign) = (rng.below(8) as i32 + 120, if rng.below(4) > 0 { 1 } else { -1 });
+                    (pair[0], pair[1]) = ((sign * a) as i8, (sign * (PAIR - 3 + rng.below(7) as i32 - a)) as i8);
+                }
+            }
+            // Sums: mostly beyond both ends of 0 .. 255, near its upper end, anywhere; or all inputs as large as can be.
+            let mut acc = [0, 1].map(|_| match set / 5 % 4 {
+                0 => sums(|| 255 + rng.below(3) as i32),
+                1 => sums(|| rng.below(600) as i32 - 200),
+                2 => sums(|| [i16::MIN as i32, -1, 0, 11, 12, 254, 255, 256, i16::MAX as i32][rng.below(9)]),
+                _ => sums(|| pick(&mut rng, 0, 32767)),
+            });
+            let tail = Tail([0, 1].map(|side| acc[side].0[L1 - SW..].try_into().unwrap()));
+            let mut want = [0i32; 16];
+            for (row, w) in s.w2.iter().enumerate() {
+                for p in 0..64 {
+                    let (side, at) = ((row / KEEP * 64 + p) / L1, (row / KEEP * 64 + p) % L1);
+                    let v = (acc[side].0[in_sums(at)] as i32).clamp(0, 255);
+                    want[(p / 4 + 16 - row % KEEP) % 16] += (v * v + 128 >> 8) * w[p] as i32;
+                }
+            }
+            // The ends of the sums must come from `tail`.
+            if SW > 0 {
+                acc.iter_mut().for_each(|a| a.0[L1 - SW..].fill(77));
+            }
+            s.extra = split(&mut s.w2);
+            assert!(s.w2.iter().flat_map(|w| w.chunks_exact(2)).all(|p| !TIGHT || (p[0] as i32 + p[1] as i32).abs() <= PAIR));
+            // With these numbers behind it, only the sums that are expected give 0.
+            (s.s2, s.w4) = ([1.0; 16], [[1.0; 16]; 2]);
+            s.b2 = want.map(|x| -x as f32);
+            let acc = [&acc[0].0, &acc[1].0];
+            assert_eq!((second_layer(acc, &tail, &s), second_layer_plain(acc, &tail, &s)), (0, 0), "set {set}: {want:?}");
+            // A sum that is wrong by 1 would be seen, as long as floats know every whole number.
+            let i = rng.below(16);
+            if want[i].abs() < 1 << 24 {
+                s.b2[i] += if want[i] > 0 { 1.0 } else { -1.0 };
+                assert!(second_layer(acc, &tail, &s) != 0 && second_layer_plain(acc, &tail, &s) != 0, "set {set}: blind for output {i}");
+            }
+            // The floats behind the sums: any numbers, the same bits. Results of millions show all 24 of them, so that another order of
+            // the additions is seen.
+            let mut r = |most: f32| (rng.below(2001) as f32 / 1000.0 - 1.0) * most;
+            let large = if set % 2 == 0 { 3.0 } else { 3e4 };
+            s.s2 = core::array::from_fn(|i| r(1.5) / want[i].abs().max(1) as f32);
+            s.b2 = core::array::from_fn(|_| r(0.5));
+            s.w4 = core::array::from_fn(|_| core::array::from_fn(|_| r(large)));
+            s.b4 = r(large);
+            for t in s.third.iter_mut() {
+                t.w.as_flattened_mut().iter_mut().chain(&mut t.b).for_each(|x| *x = r(0.4));
+                t.out.iter_mut().for_each(|x| *x = r(large));
+            }
+            assert_eq!(second_layer(acc, &tail, &s), second_layer_plain(acc, &tail, &s), "set {set}");
+            s.third.iter_mut().for_each(|t| (t.w, t.b, t.out) = ([[0.0; 32]; 32], [0.0; 32], [0.0; 32]));
+            s.b4 = 0.0;
+        }
+    }
+
+    /// Neurons may only go where they meet the same outputs, and the last ones, which have rows for the facts, only among themselves.
+    #[test]
+    fn neurons_keep_their_connections() {
+        if !DEEP {
+            return;
+        }
+        let mut rng = Rng(10);
+        let size = L2 * 2 * L1;
+        for most in [30, 90, 127] {
+            let w: Vec<u8> = (0..2 * size).map(|_| pick(&mut rng, 0, most) as i8 as u8).collect();
+            let to = places(&w.chunks_exact(size).collect::<Vec<_>>());
+            let mut seen = to.clone();
+            seen.sort();
+            assert!(seen.into_iter().eq(0..L1));
+            for (j, &p) in to.iter().enumerate() {
+                assert!(p / 4 % 16 == j / 4 % 16 && (p < L1 - SW || p / 64 == j / 64), "{j} goes to {p}");
+            }
         }
     }
 }

@@ -1,6 +1,7 @@
-//! Principal variation search with iterative deepening. The framework (hash
-//! table, null move, reductions, singular extensions, history and correction
-//! tables) is public knowledge going back decades; this is our own write-up of it.
+//! Principal variation search with iterative deepening. The order of its steps and
+//! most of their rules follow Stockfish (16 to 17.1) and engines of its school, as
+//! the AI that wrote this remembered them; the wording and today's numbers are
+//! BOJE's own. See "Thanks" in the README.
 
 use crate::hce;
 use crate::history::*;
@@ -489,6 +490,7 @@ impl<const SET: usize> Searcher<SET> {
 
     /// Tiny noise keeps the search from treating all drawing lines alike. An
     /// aggressive BOJE counts a draw as a small loss for itself.
+    /// (An idea of Ethereal and Stockfish.)
     #[inline(always)]
     fn draw(&self, p: &Position) -> i32 {
         let d = self.p.agg_draw;
@@ -743,6 +745,7 @@ impl<const SET: usize> Searcher<SET> {
                 let (f, t) = prev.danger;
                 grav(&mut self.hist.main[us ^ 1][f as usize][t as usize][prev.mv.from_to()], b);
             }
+            // Depth changed in hindsight: after Stockfish.
             if prev.reduction >= self.p.hind_up && !worse {
                 depth += 1;
             } else if prev.reduction >= 1 && depth >= 2 && stat + prev.eval > self.p.hind_down {
@@ -775,6 +778,7 @@ impl<const SET: usize> Searcher<SET> {
                 }
             }
             // Null move: if passing still beats beta, a real move will too.
+            // (The conditions and the check at high depth: after Stockfish.)
             if cut
                 && prev.mv.is_some()
                 && eval >= beta
@@ -946,6 +950,7 @@ impl<const SET: usize> Searcher<SET> {
             }
 
             // Singular extension: is the hash move much better than the rest?
+            // (Conditions, multi-cut and negative extensions: after Stockfish.)
             let mut ext = 0;
             if mv == tt_move
                 && !root
@@ -1070,6 +1075,7 @@ impl<const SET: usize> Searcher<SET> {
                 self.ss[s].reduction = 0;
                 stat!(13);
                 stat!(30, (nd - rd).max(0));
+                // The second look, a little deeper or shallower: after Stockfish.
                 if v > alpha && rd < nd {
                     stat!(14);
                     if !root {
@@ -1117,11 +1123,13 @@ impl<const SET: usize> Searcher<SET> {
                         stat!(12, quiet);
                         stat!(28, mc == 1 && tt_move.is_none());
                         stat!(29, tt_move.is_none());
+                        // Which cutoffs count: after Stockfish.
                         self.ss[s].cutoffs += (ext < 2 || PV) as i32;
                         break;
                     }
                     alpha = v;
                     // Later moves are unlikely to improve again.
+                    // (After Stockfish.)
                     if depth > 2 && depth < 14 && v.abs() < MATE_BOUND {
                         depth = (depth - self.p.alpha_red).max(1);
                     }
@@ -1204,6 +1212,7 @@ impl<const SET: usize> Searcher<SET> {
         if best < floor && !singular {
             best = floor;
         }
+        // A score above beta is drawn towards it: after Stockfish.
         if best >= beta && best.abs() < MATE_BOUND && beta.abs() < MATE_BOUND {
             best = (best * depth + beta) / (depth + 1);
         }

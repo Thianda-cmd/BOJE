@@ -1,5 +1,6 @@
 //! Fixed workload for speed measurements and for spotting accidental changes in
-//! behaviour: the node count is a fingerprint of the search.
+//! behaviour: the node count is a fingerprint of the search. Three of the positions
+//! are well known from tests of move generators.
 
 use crate::position::*;
 use crate::search::*;

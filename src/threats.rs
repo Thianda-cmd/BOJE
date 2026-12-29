@@ -68,20 +68,14 @@ pub fn attacked(p: &Position) -> [Attacked; 2] {
     }
 }
 
-#[cfg(all(not(target_feature = "avx512f"), target_feature = "bmi2"))]
+#[cfg(not(target_feature = "avx512f"))]
 #[inline(always)]
 pub fn attacked(p: &Position) -> [Attacked; 2] {
     attacked_plain(p)
 }
 
-/// Without PEXT the tables are slow, and filling the rays with shifts is faster.
-#[cfg(not(any(target_feature = "avx512f", target_feature = "bmi2")))]
-#[inline(always)]
-pub fn attacked(p: &Position) -> [Attacked; 2] {
-    attacked_fill(p)
-}
-
-/// The same as the AVX-512 version, one direction after the other.
+/// The same as the AVX-512 version, one direction after the other. Only for the tests: piece by piece is faster.
+#[cfg(test)]
 pub fn attacked_fill(p: &Position) -> [Attacked; 2] {
     let tb = t();
     let empty = !p.occ();
@@ -112,7 +106,7 @@ pub fn attacked_fill(p: &Position) -> [Attacked; 2] {
     })
 }
 
-/// The same with table lookups, piece by piece.
+/// The same piece by piece.
 pub fn attacked_plain(p: &Position) -> [Attacked; 2] {
     let tb = t();
     let occ = p.occ();

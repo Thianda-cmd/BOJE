@@ -1,2 +1,7 @@
-[build]
+# For all systems. Not in [build]: flags that you have for your own system, for example for another
+# linker, would replace those; to these they are added.
+[target.'cfg(all())']
 rustflags = ["-C", "target-cpu=native"]
+
+[alias]
+everybody = "run --quiet --package everybody"

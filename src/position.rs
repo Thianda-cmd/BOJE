@@ -373,6 +373,9 @@ impl Position {
         self.pinned = pinned;
     }
 
+    // A profile-guided build puts copies of the functions marked like this into the search. That makes the AVX2 program 2% slower:
+    // it has more code than the processor's first cache holds anyway.
+    #[cfg_attr(all(target_feature = "avx2", not(target_feature = "avx512f")), inline(never))]
     pub fn make(&mut self, mv: Move) {
         let us = self.stm as usize;
         let them = us ^ 1;
@@ -503,6 +506,7 @@ impl Position {
     }
 
     /// Strictly legal moves. NOISY = captures and promotions, QUIET = the rest.
+    #[cfg_attr(all(target_feature = "avx2", not(target_feature = "avx512f")), inline(never))]
     pub fn generate<const NOISY: bool, const QUIET: bool>(&self, l: &mut MoveList) {
         let tb = t();
         let us = self.stm as usize;
@@ -726,6 +730,7 @@ impl Position {
 
     /// Full legality test for a move that may come from another position (hash
     /// table, killer slot).
+    #[cfg_attr(all(target_feature = "avx2", not(target_feature = "avx512f")), inline(never))]
     pub fn is_legal(&self, mv: Move) -> bool {
         if mv.is_none() {
             return false;
@@ -824,6 +829,8 @@ impl Position {
     }
 
     /// Does the exchange started by `mv` win at least `threshold`?
+    /// The way of counting is that of Ethereal by Andrew Grant.
+    #[cfg_attr(all(target_feature = "avx2", not(target_feature = "avx512f")), inline(never))]
     pub fn see_ge(&self, mv: Move, threshold: i32) -> bool {
         if mv.is_castle() {
             return threshold <= 0;

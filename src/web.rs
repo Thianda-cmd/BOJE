@@ -34,7 +34,8 @@ fn web() -> &'static mut Web {
 }
 
 /// Make room for `len` bytes and return the address of the buffer.
-#[no_mangle]
+// Names for the outside world only in the browser: in the program for every PC they would be there four times.
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C" fn boje_buffer(len: usize) -> *mut u8 {
     let w = web();
     if w.buf.len() < len {
@@ -44,7 +45,7 @@ pub extern "C" fn boje_buffer(len: usize) -> *mut u8 {
 }
 
 /// Runs the command in the first `len` bytes; returns the length of the answer.
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C" fn boje_call(len: usize) -> usize {
     let w = web();
     let cmd = String::from_utf8_lossy(&w.buf[..len]).to_string();
@@ -56,7 +57,7 @@ pub extern "C" fn boje_call(len: usize) -> usize {
 
 /// Use the network file in the first `len` bytes of the buffer. Returns 1 if it
 /// fits this build.
-#[no_mangle]
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C" fn boje_network(len: usize) -> usize {
     let s = searcher();
     match crate::nnue::load_bytes(&web().buf[..len]) {

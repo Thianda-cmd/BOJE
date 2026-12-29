@@ -147,7 +147,7 @@ pub struct Rows {
     /// So many at the front are finer states, always an even number (see `wide`).
     pub wide: usize,
     /// By kind of man: from this number of squares near a king on, the second row of the number is needed as well; and the
-    /// same for every word of the numbers in the fast version. A program for the network sets them.
+    /// same for every word of the numbers in the fast versions. A program for the network sets them.
     second: [u16; 6],
     lanes: [u16; 32],
 }
@@ -162,10 +162,8 @@ impl Rows {
     pub fn set_second(&mut self, by_kind: [u16; 6]) {
         self.second = by_kind;
         self.lanes = [u16::MAX; 32];
-        for (j, k) in [ROOK, ROOK, QUEEN, QUEEN, BISHOP, BISHOP, KNIGHT, KNIGHT].into_iter().enumerate() {
-            self.lanes[4 * j] = by_kind[k];
-        }
-        for (word, k) in [(3, PAWN), (7, PAWN), (11, KING), (15, KING)] {
+        #[cfg(target_feature = "avx2")]
+        for (word, k) in fast::NEAR {
             self.lanes[word] = by_kind[k];
         }
     }
@@ -197,25 +195,9 @@ fn beside(x: Bb) -> Bb {
 #[cfg_attr(feature = "prof", inline(never))]
 #[cfg_attr(not(feature = "prof"), inline(always))]
 pub fn collect<const BITS: u32>(p: &Position, flip: [u8; 2], out: &mut Rows, info: &mut Attacks) {
-    #[cfg(all(
-        target_feature = "bmi2",
-        target_feature = "avx512bw",
-        target_feature = "avx512vl",
-        target_feature = "avx512vbmi",
-        target_feature = "avx512vbmi2",
-        target_feature = "avx512vpopcntdq",
-        target_feature = "gfni"
-    ))]
+    #[cfg(target_feature = "avx2")]
     return fast::collect::<BITS>(p, flip, out, info);
-    #[cfg(not(all(
-        target_feature = "bmi2",
-        target_feature = "avx512bw",
-        target_feature = "avx512vl",
-        target_feature = "avx512vbmi",
-        target_feature = "avx512vbmi2",
-        target_feature = "avx512vpopcntdq",
-        target_feature = "gfni"
-    )))]
+    #[cfg(not(target_feature = "avx2"))]
     collect_plain::<BITS>(p, flip, out, info)
 }
 
@@ -502,6 +484,10 @@ fn ray(from: Bb, empty: Bb, by: u32, left: bool, keep: Bb) -> Bb {
 mod fast {
     use super::*;
     use core::arch::x86_64::*;
+
+    /// Which of the 32 numbers of `collect` count squares near a king, and for which kind of man.
+    pub const NEAR: [(usize, usize); 12] =
+        [(0, ROOK), (4, ROOK), (8, QUEEN), (12, QUEEN), (16, BISHOP), (20, BISHOP), (24, KNIGHT), (28, KNIGHT), (3, PAWN), (7, PAWN), (11, KING), (15, KING)];
 
     const A: i64 = FILE_A as i64;
     const H: i64 = FILE_H as i64;
@@ -931,6 +917,396 @@ mod fast {
             }
             out.n = n;
             out.wide = if BITS & FINER != 0 { men + men % 2 } else { 0 };
+        }
+    }
+}
+
+/// The same in 256-bit registers, for processors without AVX-512 (or without a part of it).
+#[cfg(all(
+    target_feature = "avx2",
+    not(all(
+        target_feature = "bmi2",
+        target_feature = "avx512bw",
+        target_feature = "avx512vl",
+        target_feature = "avx512vbmi",
+        target_feature = "avx512vbmi2",
+        target_feature = "avx512vpopcntdq",
+        target_feature = "gfni"
+    ))
+))]
+mod fast {
+    use super::*;
+    use core::arch::x86_64::*;
+
+    #[repr(C, align(32))]
+    struct Table<T>(T);
+
+    /// A number for both views in one register: White's in the lower half, Black's in the upper one.
+    const TWICE: u32 = 0x1_0001;
+
+    /// Number of a man's kind in both views, times 64, by piece code (see `man`).
+    const fn kinds(many: u32) -> [u32; 16] {
+        let mut t = [0; 16];
+        let mut pc = 0;
+        while pc < 16 {
+            let (c, pt) = (pc as u32 >> 3, pc as u32 & 7);
+            t[pc] = (c * many + pt) * 64 | ((c ^ 1) * many + pt) * 64 << 16;
+            pc += 1;
+        }
+        t
+    }
+    static KIND: [u32; 16] = kinds(6);
+    static KIND_5: [u32; 16] = kinds(5);
+
+    /// What the 32 numbers of `collect` are, in the order that packing leaves them in, two each (White's
+    /// and Black's men): the group and the kind of man.
+    const WORDS: [(u32, usize); 16] = [
+        (REACH, ROOK), (REACH, QUEEN), (SHELTER, PAWN), (REACH, KING),
+        (REACH, BISHOP), (REACH, KNIGHT), (SHELTER, KING), (0, 0),
+        (SHELTER, ROOK), (SHELTER, QUEEN), (CHECKS, ROOK), (CHECKS, QUEEN),
+        (SHELTER, BISHOP), (SHELTER, KNIGHT), (CHECKS, BISHOP), (CHECKS, KNIGHT),
+    ];
+    /// Packing two registers into bytes swaps the middle quarters.
+    const QUARTERS: [usize; 4] = [0, 2, 1, 3];
+
+    struct For<const BITS: u32>;
+    impl<const BITS: u32> For<BITS> {
+        /// The row of a number is its place here plus the number itself, in both views.
+        const PLACES: Table<[[u16; 32]; 2]> = {
+            let mut t = [[0u16; 32]; 2];
+            let mut i = 0;
+            while i < 64 {
+                let (v, c, (group, k)) = (i / 32, i % 2, WORDS[i % 32 / 2]);
+                let (us, them) = (c ^ v, c ^ v ^ 1);
+                t[v][i % 32] = match group {
+                    SHELTER => at(BITS, SHELTER) + (them * 6 + k) * 10,
+                    REACH => at(BITS, REACH) + (us * 5 + k - 1) * 32,
+                    CHECKS => at(BITS, CHECKS) + (us * 4 + k - 1) * 3 - 1,
+                    _ => 0,
+                } as u16;
+                i += 1;
+            }
+            Table(t)
+        };
+        /// A bit for every number that can have a row at all, in the order of the quarters.
+        const ROWS: u32 = {
+            let (mut m, mut i) = (0, 0);
+            while i < 32 {
+                if WORDS[QUARTERS[i / 8] * 4 + i % 8 / 2].0 & BITS != 0 {
+                    m |= 1 << i;
+                }
+                i += 1;
+            }
+            m
+        };
+    }
+
+    static LIMITS: Table<[u16; 32]> = {
+        let mut t = [u16::MAX; 32];
+        let mut i = 0;
+        while i < 32 {
+            match WORDS[i / 2].0 {
+                REACH => t[i] = 31,
+                CHECKS => t[i] = 3,
+                _ => {}
+            }
+            i += 1;
+        }
+        Table(t)
+    };
+
+    /// Which of the numbers count squares near a king, and for which kind of man.
+    pub const NEAR: [(usize, usize); 12] = {
+        let mut t = [(0, 0); 12];
+        let (mut n, mut i) = (0, 0);
+        while i < 32 {
+            if WORDS[i / 2].0 == SHELTER {
+                t[n] = (i, WORDS[i / 2].1);
+                n += 1;
+            }
+            i += 1;
+        }
+        t
+    };
+
+    /// Moves the words named by the bits of a number to the front.
+    static FRONT: Table<[[u8; 16]; 256]> = {
+        let mut t = [[0x80; 16]; 256];
+        let mut m = 0;
+        while m < 256 {
+            let (mut n, mut i) = (0, 0);
+            while i < 8 {
+                if m >> i & 1 != 0 {
+                    t[m][2 * n] = 2 * i as u8;
+                    t[m][2 * n + 1] = 2 * i as u8 + 1;
+                    n += 1;
+                }
+                i += 1;
+            }
+            m += 1;
+        }
+        Table(t)
+    };
+
+    /// Turns Black's half of a pair of sets upside down.
+    const TURN: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 15, 14, 13, 12, 11, 10, 9, 8];
+
+    #[inline(always)]
+    pub fn collect<const BITS: u32>(p: &Position, flip: [u8; 2], out: &mut Rows, info: &mut Attacks) {
+        let tb = t();
+        let occ = p.occ();
+        let kings = [p.king_sq(WHITE), p.king_sq(BLACK)];
+        // SAFETY: AVX2 is there, see the head of the module. The lists have room for all facts that can be true at once and
+        // for a register behind them (`MOST`).
+        unsafe {
+            // ---- lines, filled by doubling the distance three times (as in threats.rs), four directions at
+            // a time: along the file, along the rank, along both diagonals; up (to the left) and down.
+            let and = |a, b| _mm256_and_si256(a, b);
+            let or = |a, b| _mm256_or_si256(a, b);
+            let set = |x: Bb| _mm256_set1_epi64x(x as i64);
+            let one = _mm256_setr_epi64x(8, 1, 9, 7);
+            let two = _mm256_add_epi64(one, one);
+            let four = _mm256_add_epi64(two, two);
+            const A: i64 = !FILE_A as i64;
+            const H: i64 = !FILE_H as i64;
+            let keep = [_mm256_setr_epi64x(!0, A, A, H), _mm256_setr_epi64x(!0, H, H, A)];
+            let empty = set(!occ);
+            macro_rules! fill {
+                ($shift:ident, $keep:expr) => {{
+                    let way = and(empty, $keep);
+                    let way2 = and(way, $shift(way, one));
+                    let way4 = and(way2, $shift(way2, two));
+                    move |x: __m256i| {
+                        let x = or(x, and(way, $shift(x, one)));
+                        let x = or(x, and(way2, $shift(x, two)));
+                        let x = or(x, and(way4, $shift(x, four)));
+                        and($shift(x, one), $keep)
+                    }
+                }};
+            }
+            let up = fill!(_mm256_sllv_epi64, keep[0]);
+            let down = fill!(_mm256_srlv_epi64, keep[1]);
+
+            let own = _mm_loadu_si128(p.colors.as_ptr() as *const _);
+            let twice = |x: Bb| _mm_set1_epi64x(x as i64);
+            let and2 = |a, b| _mm_and_si128(a, b);
+            let or2 = |a, b| _mm_or_si128(a, b);
+            let not = |a, b| _mm_andnot_si128(b, a); // a without b
+            let swap = |x| _mm_shuffle_epi32::<0b01_00_11_10>(x);
+            let men_of = |pt: usize| and2(own, twice(p.types[pt]));
+            let pair = |a, b| _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(a), b);
+            let low = |z| _mm256_castsi256_si128(z);
+            let high = |z| _mm256_extracti128_si256::<1>(z);
+            // A set of each colour in all four lanes.
+            let each = |x| [_mm256_broadcastq_epi64(x), _mm256_broadcastq_epi64(swap(x))];
+
+            // Rooks go along files and ranks, bishops along diagonals.
+            let slow = pair(men_of(ROOK), men_of(BISHOP));
+            let slow = [_mm256_unpacklo_epi64(slow, slow), _mm256_unpackhi_epi64(slow, slow)];
+            let slow = slow.map(|x| [up(x), down(x)]);
+            let none = [[_mm256_setzero_si256(); 2]; 2];
+            let queens = if p.types[QUEEN] != 0 { each(men_of(QUEEN)).map(|x| [up(x), down(x)]) } else { none };
+            let king_bb = men_of(KING);
+            let rays = each(king_bb).map(|x| [up(x), down(x)]);
+
+            // Lines of White's and Black's, then diagonals of White's and Black's.
+            let merge = |x: [__m256i; 2]| or(_mm256_unpacklo_epi64(x[0], x[1]), _mm256_unpackhi_epi64(x[0], x[1]));
+            let join = |z| or2(low(z), high(z));
+            let rook_bishop = merge(slow.map(|[u, d]| or(u, d)));
+            let queen = join(merge(queens.map(|[u, d]| or(u, d))));
+            let lines = merge(rays.map(|[u, d]| or(u, d)));
+            // A man stands alone between a king and an enemy slider if it is the first one seen from both ends.
+            let alone = merge([WHITE, BLACK].map(|c| {
+                let sliders = |d: usize| or(slow[c ^ 1][d], queens[c ^ 1][d]);
+                or(and(rays[c][0], sliders(1)), and(rays[c][1], sliders(0)))
+            }));
+            let alone = and2(join(alone), twice(occ));
+
+            // ---- the rest for both colours at once: pairs of sets, White's and Black's
+            // x and y after steps to the left and to the right, without what wrapped around.
+            let steps = |x, y| or2(and2(x, twice(!FILE_H)), and2(y, twice(!FILE_A)));
+            // With Black's half upside down, both sides' pawns go up.
+            let turning = _mm_loadu_si128(TURN.as_ptr() as *const _);
+            let turn = |x| _mm_shuffle_epi8(x, turning);
+            let pawns = men_of(PAWN);
+            let by0 = {
+                let x = turn(pawns);
+                turn(steps(_mm_slli_epi64::<7>(x), _mm_slli_epi64::<9>(x)))
+            };
+            let knights = {
+                let x = men_of(KNIGHT);
+                let near = steps(_mm_srli_epi64::<1>(x), _mm_slli_epi64::<1>(x));
+                let far = or2(
+                    and2(_mm_srli_epi64::<2>(x), twice(!(FILE_H | FILE_H >> 1))),
+                    and2(_mm_slli_epi64::<2>(x), twice(!(FILE_A | FILE_A << 1))),
+                );
+                or2(
+                    or2(_mm_slli_epi64::<16>(near), _mm_srli_epi64::<16>(near)),
+                    or2(_mm_slli_epi64::<8>(far), _mm_srli_epi64::<8>(far)),
+                )
+            };
+            let king = _mm_set_epi64x(tb.king[kings[1]] as i64, tb.king[kings[0]] as i64);
+            let (rook, bishop) = (low(rook_bishop), high(rook_bishop));
+            // Attacked by pawns, also by minor pieces, also by rooks, by anything.
+            let by1 = or2(by0, or2(knights, bishop));
+            let by2 = or2(by1, rook);
+            let by3 = or2(by2, or2(queen, king));
+            let to = info.by.as_mut_ptr() as *mut __m128i;
+            _mm_storeu_si128(to, _mm_unpacklo_epi64(by0, by1));
+            _mm_storeu_si128(to.add(1), _mm_unpacklo_epi64(by2, by3));
+            _mm_storeu_si128(to.add(2), _mm_unpackhi_epi64(by0, by1));
+            _mm_storeu_si128(to.add(3), _mm_unpackhi_epi64(by2, by3));
+            // The same by the other side.
+            let (foe0, foe1, foe2, foe3) = (swap(by0), swap(by1), swap(by2), swap(by3));
+            _mm_storeu_si128(info.line.as_mut_ptr() as *mut _, low(lines));
+            _mm_storeu_si128(info.diagonal.as_mut_ptr() as *mut _, high(lines));
+            // White's and Black's half together.
+            let all = |x| _mm_cvtsi128_si64(or2(x, swap(x))) as Bb;
+            let discover = all(not(alone, own));
+            info.discover = discover;
+
+            // ---- facts about men
+            let (o0, o1) = (out.row[0].as_mut_ptr(), out.row[1].as_mut_ptr());
+            let flips = flip[0] as u32 | (flip[1] as u32) << 16;
+            let square = |s: usize| s as u32 * TWICE ^ flips;
+            let mut n = 0;
+            macro_rules! put {
+                ($set:expr, |$s:ident| $row:expr) => {{
+                    let mut b: Bb = $set;
+                    while b != 0 {
+                        let $s = pop(&mut b);
+                        let row: u32 = $row;
+                        *o0.add(n) = row as u16;
+                        *o1.add(n) = (row >> 16) as u16;
+                        n += 1;
+                    }
+                }};
+            }
+            let first = |group: u32| at(BITS, group) as u32 * TWICE;
+            let bit_of = |x: Bb, s: usize, value: u32| has(x, s) as u32 * value;
+            let man = |s: usize| KIND[p.board[s] as usize & 15] + square(s);
+
+            // Attacked men: cheapest attacker as a number of two bits (pawn, minor, rook, other).
+            let hit = all(not(and2(own, foe3), twice(p.types[KING])));
+            let class0 = all(not(not(own, foe0), not(foe2, foe1))); // no pawn, but a minor or no rook
+            let class1 = all(not(own, foe1));
+            if BITS & FINER != 0 {
+                // Cheapest defender (none, pawn, minor, other), and squares that two kinds attack.
+                let guard0 = all(and2(own, or2(by0, not(by3, by1))));
+                let guard1 = all(not(and2(own, by3), by0));
+                let two = or2(and2(by0, knights), and2(or2(by0, knights), bishop));
+                let two = or2(or2(two, and2(by1, rook)), and2(by2, queen));
+                let two = or2(two, and2(or2(by2, queen), king));
+                let (two_guard, two_hit) = (all(and2(own, two)), all(and2(own, swap(two))));
+                put!(hit, |s| {
+                    let state = bit_of(two_guard, s, 1) + bit_of(two_hit, s, 2) + bit_of(guard0, s, 4) + bit_of(guard1, s, 8) + bit_of(class0, s, 16) + bit_of(class1, s, 32);
+                    KIND_5[p.board[s] as usize & 15] + square(s) + state * (640 * TWICE)
+                });
+                // An empty row if their number is odd.
+                *o0.add(n) = size(BITS) as u16;
+                *o1.add(n) = size(BITS) as u16;
+                n += n % 2;
+            } else {
+                let kept = all(and2(own, by3));
+                put!(hit, |s| man(s) + (bit_of(kept, s, 1) + bit_of(class0, s, 2) + bit_of(class1, s, 4)) * (768 * TWICE));
+            }
+            out.wide = if BITS & FINER != 0 { n } else { 0 };
+            if BITS & PINS != 0 {
+                let pinned = all(and2(alone, own));
+                if pinned | discover != 0 {
+                    put!(pinned, |s| first(PINS) + man(s));
+                    put!(discover, |s| first(PINS) + 768 * TWICE + man(s));
+                }
+            }
+            let pawn_sets = [p.colors[0] & p.types[PAWN], p.colors[1] & p.types[PAWN]];
+            let hits = [info.by[0][0], info.by[1][0]];
+            if BITS & PUSH != 0 {
+                let on = |c: usize| stepped_on(c, pawn_sets[c ^ 1], occ, hits[c]) & p.colors[c] & !hits[c ^ 1];
+                put!((on(WHITE) | on(BLACK)) & !(p.types[PAWN] | p.types[KING]), |s| first(PUSH) + man(s));
+            }
+            for c in 0..2 {
+                if BITS & FORM != 0 {
+                    let sets = forms(c, pawn_sets, hits);
+                    put!(pawn_sets[c], |s| {
+                        let form: u32 = sets.iter().zip(FORM_STEPS).map(|(a, step)| bit_of(*a, s, step as u32)).sum();
+                        first(FORM) - 8 * TWICE + form * (96 * TWICE) + (48 << (16 * (c ^ 1))) + square(s)
+                    });
+                }
+                let place = |s: usize| (64 << (16 * (c ^ 1))) + square(s);
+                if BITS & PAWNS != 0 {
+                    let (isolated, doubled) = weak(c, pawn_sets[c]);
+                    put!(passed(c, pawn_sets), |s| first(PAWNS) + place(s));
+                    put!(isolated, |s| first(PAWNS) + 128 * TWICE + place(s));
+                    put!(doubled, |s| first(PAWNS) + 256 * TWICE + place(s));
+                }
+                if BITS & PASSER != 0 {
+                    let free = passed(c, pawn_sets);
+                    if free != 0 {
+                        let [a, b, d] = way_ahead(c, free, p.colors, info.by[c ^ 1][3]);
+                        put!(free, |s| first(PASSER) + (bit_of(a, s, 1) + bit_of(b, s, 2) + bit_of(d, s, 4)) * (128 * TWICE) + place(s));
+                    }
+                }
+            }
+
+            // ---- numbers: eight registers of four sets, whose bits are counted
+            if BITS & (SHELTER | REACH | CHECKS) != 0 {
+                let ring = swap(or2(king, king_bb)); // around the other king
+                let free = _mm_andnot_si128(or2(own, foe0), _mm_set1_epi64x(-1));
+                let safe = _mm_andnot_si128(or2(own, foe3), _mm_set1_epi64x(-1));
+                let same = |x| _mm256_broadcastsi128_si256(x);
+                let queen_knight = pair(queen, knights);
+                // From where the men of a set would give check to the other king.
+                let from = _mm256_shuffle_epi32::<0b01_00_11_10>(lines);
+                let from2 = pair(join(from), _mm_set_epi64x(tb.knight[kings[0]] as i64, tb.knight[kings[1]] as i64));
+                let nibble = _mm256_set1_epi8(15);
+                let ones = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4));
+                let zero = _mm256_setzero_si256();
+                let count = |x| {
+                    let (a, b) = (and(x, nibble), and(_mm256_srli_epi16::<4>(x), nibble));
+                    _mm256_sad_epu8(_mm256_add_epi8(_mm256_shuffle_epi8(ones, a), _mm256_shuffle_epi8(ones, b)), zero)
+                };
+                let pack = |a, b| _mm256_packus_epi32(a, b);
+                let open = pack(count(and(rook_bishop, same(free))), count(and(queen_knight, same(free))));
+                let rest = pack(count(pair(and2(by0, ring), and2(king, ring))), count(_mm256_zextsi128_si256(and2(king, free))));
+                let near = pack(count(and(rook_bishop, same(ring))), count(and(queen_knight, same(ring))));
+                let checks = pack(count(and(and(rook_bishop, from), same(safe))), count(and(and(queen_knight, from2), same(safe))));
+                let limit = |x, i: usize| _mm256_min_epu16(x, _mm256_load_si256(LIMITS.0.as_ptr().add(i) as *const _));
+                let counts = [limit(pack(open, rest), 0), limit(pack(near, checks), 16)];
+                // Free squares count only where there are such men, the others from one on.
+                let gone = _mm256_packs_epi32(_mm256_cmpeq_epi64(rook_bishop, zero), _mm256_cmpeq_epi64(queen_knight, zero));
+                let empty = _mm256_blend_epi16::<0b1111_0000>(_mm256_packs_epi32(gone, zero), _mm256_cmpeq_epi16(counts[0], zero));
+                let bytes = |a, b| _mm256_movemask_epi8(_mm256_packs_epi16(a, b)) as u32;
+                let always = if BITS & REACH != 0 { 0b1100_0000 } else { 0 }; // the kings' free squares
+                let used = !bytes(empty, _mm256_cmpeq_epi16(counts[1], zero)) & For::<BITS>::ROWS | always;
+                let places: &'static Table<[[u16; 32]; 2]> = &For::<BITS>::PLACES;
+                let rows = [0, 1].map(|i| [0, 1].map(|v: usize| _mm256_add_epi16(counts[i], _mm256_load_si256(places.0[v].as_ptr().add(16 * i) as *const _))));
+                macro_rules! quarter {
+                    ($which:expr, $x:expr, $at:expr, $half:ident) => {{
+                        let m = ($which >> $at & 255) as usize;
+                        let front = _mm_load_si128(FRONT.0[m].as_ptr() as *const _);
+                        _mm_storeu_si128(o0.add(n) as *mut _, _mm_shuffle_epi8($half($x[0]), front));
+                        _mm_storeu_si128(o1.add(n) as *mut _, _mm_shuffle_epi8($half($x[1]), front));
+                        n += m.count_ones() as usize;
+                    }};
+                }
+                quarter!(used, rows[0], 0, low);
+                quarter!(used, rows[1], 8, low);
+                quarter!(used, rows[0], 16, high);
+                quarter!(used, rows[1], 24, high);
+                if BITS & SHELTER != 0 {
+                    // counts[i] is at least that number if it is the larger of the two.
+                    let more = |i: usize| _mm256_cmpeq_epi16(_mm256_max_epu16(counts[i], _mm256_loadu_si256(out.lanes.as_ptr().add(16 * i) as *const _)), counts[i]);
+                    let again = bytes(more(0), more(1));
+                    if again != 0 {
+                        let rows = rows.map(|x| x.map(|x| _mm256_add_epi16(x, _mm256_set1_epi16(120))));
+                        quarter!(again, rows[0], 0, low);
+                        quarter!(again, rows[1], 8, low);
+                        quarter!(again, rows[0], 16, high);
+                        quarter!(again, rows[1], 24, high);
+                    }
+                }
+            }
+            out.n = n;
         }
     }
 }

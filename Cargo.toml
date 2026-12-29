@@ -8,6 +8,9 @@ authors = ["Mikolaj Boje"]
 license-file = "LICENSE"
 publish = false
 
+[workspace]
+members = ["everybody"]
+
 [lib]
 name = "boje_core"
 path = "src/lib.rs"
@@ -37,3 +40,7 @@ strip = false
 inherits = "release"
 lto = "off"
 codegen-units = 16
+
+# Plain `cargo test`: with the checks of a debug build (overflow and so on), but fast enough to wait for.
+[profile.test]
+opt-level = 2

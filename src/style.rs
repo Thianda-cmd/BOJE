@@ -2,7 +2,8 @@
 //! side BOJE plays: pressure on the enemy king, open lines and pawn storms
 //! towards it, pieces kept on the board, and draws worth less than nothing. Were
 //! the bonus given to both sides, BOJE would mostly become afraid for its own
-//! king. All weights default to zero, which is the normal BOJE.
+//! king. All weights default to zero, which is the normal BOJE. (A bonus for one's
+//! own side is an old idea: contempt, or optimism in Stockfish. The terms are ours.)
 
 use crate::attacks::*;
 use crate::position::Position;

@@ -1,5 +1,7 @@
 //! Transposition table: 10-byte entries, three to a 32-byte cluster. Fields are
-//! relaxed atomics; a torn entry is harmless because moves are re-validated.
+//! relaxed atomics; a torn entry is harmless because moves are re-validated. What
+//! an entry holds, which one stays and which one has to go follow Stockfish's table,
+//! the order of the fields and the age that of Reckless.
 
 use crate::types::*;
 use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};

@@ -16,8 +16,12 @@ version 18, `nets/N2bc.bjnn`
 BOJE plays with the mean of the two networks that came out of the last stages. The numbers of its
 search (`src/params.rs`) were tuned by games of BOJE against itself.
 
-No weights, code or tuned constants of another engine are in BOJE. The first eleven versions learned
-only from BOJE's own games; they were much weaker.
+The program that trained the network is our own too; it is not part of this copy.
+
+No weights and no files of another engine are in BOJE. The rules of its search are largely those of Stockfish
+and its school, and the first values of its numbers lay near theirs; games of BOJE against itself have since
+moved most of them, some fixed ones are still the same (more in the [README](README.md)). The first eleven
+versions learned only from BOJE's own games; they were much weaker.
 
 ## Where the games come from
 

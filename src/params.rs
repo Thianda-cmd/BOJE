@@ -1,6 +1,7 @@
-//! Every tunable number of the search in one place. They began as round guesses of
-//! our own; then games of BOJE against itself tuned those that matter. All of them
-//! are UCI options when the engine runs with BOJE_TUNE=1.
+//! Every tunable number of the search in one place. The first values were rounded
+//! from memory of strong engines, above all Stockfish; games of BOJE against itself
+//! then tuned those that matter. All of them are UCI options when the engine runs
+//! with BOJE_TUNE=1.
 
 macro_rules! params {
     ($($name:ident = $def:expr, $min:expr, $max:expr;)*) => {

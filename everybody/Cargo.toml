@@ -1,0 +1,6 @@
+# `cargo everybody` makes one program for every 64-bit PC, see src/main.rs.
+[package]
+name = "everybody"
+edition = "2021"
+rust-version = "1.89"
+publish = false

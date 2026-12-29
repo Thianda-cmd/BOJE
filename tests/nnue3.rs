@@ -384,6 +384,8 @@ fn simd_and_portable_match_plain() {
     // Finding the facts square by square is slow, so there are fewer games.
     compare(FACTS, 20, 80);
     compare(FACTS, 20, 63);
+    // One more, and two of them do not fit into a byte any more.
+    compare(FACTS, 20, 64);
     compare(0, 10, 80);
     compare(FACTS & (facts::PAWNS | facts::CHECKS | facts::PUSH | facts::FORM), 10, 63);
 }

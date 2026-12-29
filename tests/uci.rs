@@ -74,6 +74,15 @@ fn what_means_nothing_disturbs_nothing() {
     assert!(e.wait("bestmove", 20000).is_some());
 }
 
+/// In a line that chess programs pass over, before "uciok".
+#[test]
+fn it_says_for_which_processors_it_was_compiled() {
+    let mut e = Engine::new();
+    e.say(b"uci\n");
+    assert_eq!(e.wait("info", 20000), Some(format!("info string code for {} processors", boje_core::uci::BUILT_FOR)));
+    assert!(e.wait("uciok", 20000).is_some());
+}
+
 /// Once the opponent has played the expected move, the clock decides, whatever else is said.
 #[test]
 fn after_a_ponderhit_the_clock_decides() {

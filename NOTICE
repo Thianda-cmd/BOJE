@@ -9,7 +9,11 @@ This program is distributed in the hope that it will be useful, but WITHOUT ANY 
 the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public
 License (file LICENSE) for more details.
 
-Additional terms under section 7 of that licence:
+The search follows the design of Stockfish, Copyright (C) The Stockfish developers, and the exchange
+evaluation that of Ethereal, Copyright (C) Andrew Grant; both are free software under the GNU General
+Public License, version 3 or later. BOJE's own text was written in December 2026.
+
+Additional terms under section 7 of that licence, for what the BOJE project itself has added:
 
 1. Credit (7 b). Keep this notice, and say "based on BOJE by Mikolaj Boje" in the documentation or the
    "about" text of whatever you pass on that contains BOJE or parts of it.

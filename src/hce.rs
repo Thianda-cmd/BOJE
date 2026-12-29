@@ -1,6 +1,6 @@
 //! Hand-written evaluation. It exists to bootstrap: it plays the very first
 //! self-play games, from which the first network learns. The numbers are round
-//! guesses of our own, not taken from any engine.
+//! guesses of the AI that wrote them.
 
 use crate::attacks::*;
 use crate::position::Position;

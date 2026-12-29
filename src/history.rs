@@ -1,4 +1,6 @@
-//! Move ordering statistics and evaluation corrections, one set per thread.
+//! Move ordering statistics and evaluation corrections, one set per thread. The
+//! corrections are an idea of Caissa; how they learn follows Stockfish (it stands in
+//! the Chess Programming Wiki too), and our set of tables is close to Reckless's.
 
 use crate::position::Position;
 use crate::types::*;

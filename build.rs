@@ -2,7 +2,8 @@
 //! The sizes compiled into the engine are read from the head of that file, unless
 //! the environment sets them (BOJE_L1, BOJE_KB, BOJE_L2, BOJE_KEEP, BOJE_SW, BOJE_FACTS).
 //! BOJE_STUB=1 takes only the sizes and embeds nothing: for the browser, where the page
-//! hands over the network anyway.
+//! hands over the network anyway, and for the program for every PC (folder everybody), where
+//! one part has the network for all.
 fn main() {
     println!("cargo:rerun-if-env-changed=BOJE_NET");
     let d = std::env::var("CARGO_MANIFEST_DIR").unwrap();
