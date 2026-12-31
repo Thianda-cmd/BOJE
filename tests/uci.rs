@@ -79,7 +79,8 @@ fn what_means_nothing_disturbs_nothing() {
 fn it_says_for_which_processors_it_was_compiled() {
     let mut e = Engine::new();
     e.say(b"uci\n");
-    assert_eq!(e.wait("info", 20000), Some(format!("info string code for {} processors", boje_core::uci::BUILT_FOR)));
+    let line = format!("info string code for {} processors", boje_core::uci::BUILT_FOR);
+    assert_eq!(e.wait("info string code", 20000), Some(line));
     assert!(e.wait("uciok", 20000).is_some());
 }
 

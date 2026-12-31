@@ -6,7 +6,7 @@ use std::process::{exit, Command, Stdio};
 use std::{env, fs};
 
 /// What `BOJE bench 13` counts, in every part. A change of the search or of the network changes it.
-const COUNT: &str = "346961";
+const COUNT: &str = "395161";
 
 /// The parts, the best one first, and what the compiler is told for each. The last one runs everywhere. No names of
 /// processors here: `-Ctarget-cpu=znver2` would also ask for things that only AMD has, and Intel would get a lesser part.
@@ -72,7 +72,7 @@ fn main() {
         }
     }
     let toml = fs::read_to_string("Cargo.toml").unwrap();
-    // 18.0.0 is called 18, but 18.0.1 must not be: two different programs need two names.
+    // 20.0.0 is called 20, but 20.0.1 must not be: two different programs need two names.
     let version = toml.split("\nversion = \"").nth(1).unwrap().split('"').next().unwrap().trim_end_matches(".0");
     let file = format!("dist/BOJE-{version}{}", env::consts::EXE_SUFFIX);
     fs::create_dir_all("dist").unwrap();

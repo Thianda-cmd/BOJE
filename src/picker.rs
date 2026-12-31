@@ -42,6 +42,11 @@ pub struct Ctx {
 /// With AVX2 or AVX-512 a score is kept as score * 256 + 255 - index: then the largest one also says
 /// which move it belongs to, and the first one wins among equals.
 const INDEXED: bool = cfg!(any(target_feature = "avx512f", target_feature = "avx2"));
+/// With the instructions of the fast captures the best score of a list is known as soon as the list is written: nobody has to read back
+/// what has just been stored in small pieces.
+const FORESEEN: bool = cfg!(all(target_feature = "bmi2", target_feature = "avx512bw", target_feature = "avx512vbmi", target_feature = "avx512vbmi2", target_feature = "avx512bitalg"));
+/// No score of any move: the best one is not known.
+const NOT_KNOWN: i32 = i32::MIN;
 /// Room for all moves of a position; the vector code writes whole registers.
 const ROOM: usize = if INDEXED { 256 + 64 } else { 256 };
 
@@ -190,9 +195,10 @@ impl Picker {
     }
 
     /// Swap the best remaining move to the front and return it.
+    /// `known`: the best score as it is kept, or NOT_KNOWN.
     #[inline(always)]
-    fn best(&mut self) -> (Move, i32) {
-        let (b, v) = self.argmax();
+    fn best(&mut self, known: i32) -> (Move, i32) {
+        let (b, v) = if FORESEEN && known != NOT_KNOWN { ((255 - (known & 255)) as usize, known >> 8) } else { self.argmax() };
         self.m.swap(b, self.cur);
         self.s.swap(b, self.cur);
         if INDEXED {
@@ -208,18 +214,29 @@ impl Picker {
 
     /// Generates and scores the captures and promotions. Like `gen_quiets` a function of
     /// its own and not a part of `next`: that one is called for every move, and the
-    /// compiler would do the preparations for these loops at each call.
+    /// compiler would do the preparations for these loops at each call. Both return the best score if they know it.
     #[inline(never)]
-    fn gen_noisy(&mut self, p: &Position, h: &Hist, c: &Ctx) {
+    fn gen_noisy<const SET: usize>(&mut self, p: &Position, h: &Hist, c: &Ctx, ni: &NodeInfo, w: &Tuned<SET>) -> i32 {
         if !self.skip_quiets {
             // The captures come first, which gives these rows time to arrive.
             h.prefetch_quiets(p.stm as usize, c);
         }
+        #[cfg(all(target_feature = "bmi2", target_feature = "avx512bw", target_feature = "avx512vbmi", target_feature = "avx512vbmi2", target_feature = "avx512bitalg"))]
+        if let Some(best) = self.gen_noisy_fast(p, h, ni, w) {
+            return best;
+        }
+        let _ = ni;
+        self.gen_noisy_plain(p, h, w);
+        NOT_KNOWN
+    }
+
+    #[inline(always)]
+    fn gen_noisy_plain<const SET: usize>(&mut self, p: &Position, h: &Hist, w: &Tuned<SET>) {
         self.append::<true, false>(p);
         for i in 0..self.n {
             let mv = self.mv(i);
             let victim = p.captured(mv);
-            let mut s = SEE_VAL[victim] * 24
+            let mut s = SEE_VAL[victim] * w.mvv
                 + h.cap[pidx(p.board[mv.from()])][mv.to()][victim] as i32;
             if mv.is_promo() {
                 s += if mv.promo_type() == QUEEN { 20000 } else { -30000 };
@@ -231,12 +248,19 @@ impl Picker {
 
     /// Generates and scores the quiet moves.
     #[inline(never)]
-    fn gen_quiets<const SET: usize>(&mut self, p: &Position, h: &Hist, c: &Ctx, ni: &NodeInfo, w: &Tuned<SET>) {
+    fn gen_quiets<const SET: usize>(&mut self, p: &Position, h: &Hist, c: &Ctx, ni: &NodeInfo, w: &Tuned<SET>) -> i32 {
         #[cfg(target_feature = "avx2")]
         if w.thr_ord == 0 && w.ord_new == 0 && (w.ord_low <= 0 || c.ply >= LOW) && (w.ord_threat * 3 / 2 + w.ord_check) as i64 <= fast::MOST_EXTRA {
+            #[cfg(all(target_feature = "bmi2", target_feature = "avx512bw", target_feature = "avx512vbmi", target_feature = "avx512vbmi2", target_feature = "avx512bitalg"))]
             return self.gen_quiets_fast(p, h, c, ni, w);
+            #[cfg(not(all(target_feature = "bmi2", target_feature = "avx512bw", target_feature = "avx512vbmi", target_feature = "avx512vbmi2", target_feature = "avx512bitalg")))]
+            {
+                self.gen_quiets_fast(p, h, c, ni, w);
+                return NOT_KNOWN;
+            }
         }
-        self.gen_quiets_plain(p, h, c, ni, w)
+        self.gen_quiets_plain(p, h, c, ni, w);
+        NOT_KNOWN
     }
 
     #[inline(always)]
@@ -289,6 +313,8 @@ impl Picker {
     // As `Position::make`.
     #[cfg_attr(all(target_feature = "avx2", not(target_feature = "avx512f")), inline(never))]
     pub fn next<const SET: usize>(&mut self, p: &Position, h: &Hist, c: &Ctx, ni: &NodeInfo, w: &Tuned<SET>) -> Move {
+        // The best score of a list that has been written in this call.
+        let mut known = NOT_KNOWN;
         loop {
             match self.stage {
                 Stage::Tt => {
@@ -296,14 +322,15 @@ impl Picker {
                     return self.tt;
                 }
                 Stage::GenNoisy => {
-                    self.gen_noisy(p, h, c);
+                    known = self.gen_noisy(p, h, c, ni, w);
                     self.stage = Stage::Noisy;
                 }
                 Stage::Noisy => {
                     if self.cur < self.n {
-                        let (mv, s) = self.best();
+                        let (mv, s) = self.best(known);
+                        known = NOT_KNOWN;
                         let need = match self.mode {
-                            Mode::Main => -s / 48,
+                            Mode::Main => -s / w.good_cap,
                             Mode::ProbCut => self.see,
                             Mode::Noisy => return mv,
                         };
@@ -331,12 +358,12 @@ impl Picker {
                         self.stage = Stage::Bad;
                         continue;
                     }
-                    self.gen_quiets(p, h, c, ni, w);
+                    known = self.gen_quiets(p, h, c, ni, w);
                     self.stage = Stage::Quiet;
                 }
                 Stage::Quiet => {
                     if !self.skip_quiets && self.cur < self.n {
-                        return self.best().0;
+                        return self.best(known).0;
                     }
                     self.stage = Stage::Bad;
                 }
@@ -367,7 +394,7 @@ impl Picker {
     }
 }
 
-/// Quiet moves in 512-bit registers.
+/// Quiet moves in 512-bit registers, captures as columns of bytes.
 #[cfg(all(
     target_feature = "bmi2",
     target_feature = "avx512bw",
@@ -416,6 +443,53 @@ mod fast {
     }
 
     impl Picker {
+        /// The moves of `gen_noisy_plain`, in the same order and with the same scores, and the best one of them. A list of origins and one of
+        /// targets as below: most men can take nobody, and here that costs neither a loop nor a wrong guess. None, and nothing is
+        /// written, where a promotion or en passant is possible.
+        #[inline(always)]
+        pub(super) fn gen_noisy_fast<const SET: usize>(&mut self, p: &Position, h: &Hist, ni: &NodeInfo, w: &Tuned<SET>) -> Option<i32> {
+            const MOST: usize = 192;
+            let (mut from, mut to) = (List::<u8, MOST>::new(), List::<u8, MOST>::new());
+            let (from, to) = (from.start(), to.start());
+            let mut n = 0;
+            // SAFETY: 16 bytes are written at a time into lists with room for 192, and sixteen men have at most eight captures each. (In a game there are at most
+            // 74 in all, on a board that `from_fen` takes at least 82.)
+            let all = p.capture_targets(ni.threats, |origin, targets| unsafe {
+                let squares = _mm512_load_si512(SQUARES.0.as_ptr() as *const _);
+                let list = _mm512_castsi512_si128(_mm512_maskz_compress_epi8(targets, squares));
+                let origins = match origin {
+                    Origin::Square(s) => _mm_set1_epi8(s as i8),
+                    Origin::Back(d) => _mm_add_epi8(list, _mm_set1_epi8(d)),
+                };
+                _mm_storeu_si128(to.add(n) as *mut _, list);
+                _mm_storeu_si128(from.add(n) as *mut _, origins);
+                n += targets.count_ones() as usize;
+            });
+            if !all {
+                return None;
+            }
+            debug_assert!(self.n == 0);
+            let (mut best, mut kept) = (NOT_KNOWN, 0);
+            for i in 0..n {
+                // SAFETY: the first n of both lists have been written, all of them squares; kept <= i.
+                unsafe {
+                    let (f, t) = (*from.add(i) as usize & 63, *to.add(i) as usize & 63);
+                    let mv = Move::new(f, t, flag::CAPTURE);
+                    let victim = (p.board[t] & 7) as usize;
+                    let score = SEE_VAL[victim] * w.mvv + *h.cap.get_unchecked(pidx(p.board[f])).get_unchecked(t).get_unchecked(victim) as i32;
+                    // As `rate` does it. The hash move has had its turn: the next one takes its place.
+                    let score = score * 256 + 255 - kept as i32;
+                    self.m.get_unchecked_mut(kept).write(mv);
+                    self.s.get_unchecked_mut(kept).write(score);
+                    let new = mv != self.tt;
+                    best = best.max(if new { score } else { NOT_KNOWN });
+                    kept += new as usize;
+                }
+            }
+            self.n = kept;
+            Some(best)
+        }
+
         /// The moves of `gen_quiets_plain`, in the same order and with the same scores. One
         /// instruction turns a set of squares into a list of their numbers (byte compression, a
         /// publicly known way to list moves, used in facts.rs as well). So the moves are a list
@@ -424,7 +498,7 @@ mod fast {
         ///
         /// Knows neither threats of our own (`thr_ord`) nor the table for the first plies.
         #[inline(always)]
-        pub(super) fn gen_quiets_fast<const SET: usize>(&mut self, p: &Position, h: &Hist, c: &Ctx, ni: &NodeInfo, w: &Tuned<SET>) {
+        pub(super) fn gen_quiets_fast<const SET: usize>(&mut self, p: &Position, h: &Hist, c: &Ctx, ni: &NodeInfo, w: &Tuned<SET>) -> i32 {
             self.cur = self.n;
             let (mut from, mut to) = (List::<u8, ROOM>::new(), List::<u8, ROOM>::new());
             let (from, to) = (from.start(), to.start());
@@ -450,6 +524,7 @@ mod fast {
                 n += count;
             });
             let mut at = 0;
+            let mut best = NOT_KNOWN;
             while at < n {
                 // SAFETY: as above.
                 let (f, t) = unsafe { (_mm512_loadu_si512(from.add(at) as *const _), _mm512_loadu_si512(to.add(at) as *const _)) };
@@ -458,16 +533,17 @@ mod fast {
                     d @ -63..=63 => ((1u128 << count) - 1 << (64 + d) >> 64) as u64,
                     _ => 0,
                 });
-                self.score_quiets(p, h, c, ni, w, f, t, there, marks);
+                best = best.max(self.score_quiets(p, h, c, ni, w, f, t, there, marks));
                 at += 64;
             }
+            best
         }
 
-        /// Appends the moves from f to t for the bits of `there`, up to 64, with their scores.
+        /// Appends the moves from f to t for the bits of `there`, up to 64, with their scores, and returns the best one.
         /// `marks`: which of them are double steps and castling moves, by `flag`.
         #[inline(always)]
         #[allow(clippy::too_many_arguments)]
-        fn score_quiets<const SET: usize>(&mut self, p: &Position, h: &Hist, c: &Ctx, ni: &NodeInfo, w: &Tuned<SET>, f: __m512i, t: __m512i, there: u64, marks: [u64; 4]) {
+        fn score_quiets<const SET: usize>(&mut self, p: &Position, h: &Hist, c: &Ctx, ni: &NodeInfo, w: &Tuned<SET>, f: __m512i, t: __m512i, there: u64, marks: [u64; 4]) -> i32 {
             // SAFETY: AVX-512 is there. At most 64 moves are written behind the first n, all in
             // whole registers, so the lists need room for 64 more than there are moves. Squares are
             // below 64 and kinds of men below 6, so all numbers of table entries are inside them.
@@ -537,6 +613,7 @@ mod fast {
                 let price = _mm512_loadu_si512(price.as_ptr() as *const _);
                 let scores = (self.s.as_mut_ptr() as *mut i32).add(self.n);
                 const DOWN: [i32; 16] = [0, -1, -2, -3, -4, -5, -6, -7, -8, -9, -10, -11, -12, -13, -14, -15];
+                let mut best = _mm512_set1_epi32(NOT_KNOWN);
                 for i in (0..count).step_by(16) {
                     // / 64, rounded towards zero
                     let s = _mm512_load_si512(sums.add(i) as *const _);
@@ -553,9 +630,12 @@ mod fast {
                     let s = _mm512_mask_add_epi32(s, (checks >> i) as u16, s, _mm512_set1_epi32(w.ord_check));
                     // As `rate` does it.
                     let index = _mm512_add_epi32(_mm512_set1_epi32(255 - (self.n + i) as i32), _mm512_loadu_si512(DOWN.as_ptr() as *const _));
-                    _mm512_storeu_si512(scores.add(i) as *mut _, _mm512_add_epi32(_mm512_slli_epi32::<8>(s), index));
+                    let s = _mm512_add_epi32(_mm512_slli_epi32::<8>(s), index);
+                    _mm512_storeu_si512(scores.add(i) as *mut _, s);
+                    best = _mm512_mask_max_epi32(best, if count - i < 16 { (1 << (count - i)) - 1 } else { !0 }, best, s);
                 }
                 self.n += count;
+                _mm512_reduce_max_epi32(best)
             }
         }
     }
@@ -789,7 +869,7 @@ mod tests {
             for i in 0..k.n {
                 let b = (i..k.n).fold(i, |b, j| if list[j].1 > list[b].1 { j } else { b });
                 list.swap(i, b);
-                assert_eq!(k.best(), list[i], "move {i} of {}", k.n);
+                assert_eq!(k.best(NOT_KNOWN), list[i], "move {i} of {}", k.n);
             }
         }
     }
@@ -840,6 +920,54 @@ mod tests {
         assert!(large > 1000, "{large}");
     }
 
+    /// Captures: the same moves as `gen_noisy_plain`, in the same order, with the same scores, and the best one known in advance.
+    #[cfg(all(target_feature = "bmi2", target_feature = "avx512bw", target_feature = "avx512vbmi", target_feature = "avx512vbmi2", target_feature = "avx512bitalg"))]
+    #[test]
+    fn fast_captures_match() {
+        crate::init();
+        let mut rng = Rng(79);
+        let mut h: Box<Hist> = crate::util::zeroed_box();
+        for e in h.cap.as_flattened_mut().as_flattened_mut() {
+            *e = (rng.below(2 * HMAX as usize + 1) as i32 - HMAX) as i16;
+        }
+        let (mut seen, mut most, mut plain, mut checks, mut pins) = (0, 0, 0, 0, 0);
+        let mut w = Tuned::<0>::default();
+        let many = ["1k6/1r1q1r2/2n1b1n1/1P1P1P2/1p1p1p2/2N1B1N1/1R1Q1R2/1K6 w - - 0 1", "r3k2r/8/8/3q4/8/q6q/8/4K3 b kq - 0 1", "1k1n1Q2/1n1Q1n1Q/1Q1n1Q1n/1n1Q1n1Q/1Q1n1Q1n/1n1Q1n1Q/KQ1n1Q1n/1n1Q1n1Q w - - 0 1"];
+        for f in crate::bench::FENS.into_iter().chain(many) {
+            for game in 0..200 {
+                w.set("mvv", [24, 4, 96, 4 + game % 93][game as usize % 4]);
+                let mut p = Position::from_fen(f).unwrap();
+                for _ in 0..80 {
+                    let l = p.legal_moves();
+                    if l.n == 0 {
+                        break;
+                    }
+                    let tt = if rng.below(3) == 0 { Move::NONE } else { l.as_slice()[rng.below(l.n)] };
+                    let ni = p.node_info();
+                    let mut both = [0, 1].map(|_| Picker::new(Mode::Noisy, tt, Move::NONE, 0));
+                    both[0].gen_noisy_plain(&p, &h, &w);
+                    match both[1].gen_noisy_fast(&p, &h, &ni, &w) {
+                        None => plain += 1,
+                        Some(best) => {
+                            let [a, b] = &both;
+                            assert_eq!(a.n, b.n, "{}", p.fen());
+                            // SAFETY: both have written these entries.
+                            let read = |x: &Picker| (0..x.n).map(|i| unsafe { (x.m[i].assume_init(), x.s[i].assume_init()) }).collect::<Vec<_>>();
+                            assert_eq!(read(a), read(b), "{}", p.fen());
+                            assert_eq!(best, read(a).iter().map(|x| x.1).max().unwrap_or(NOT_KNOWN), "{}", p.fen());
+                            most = most.max(a.n);
+                            seen += a.n;
+                            checks += (p.in_check() && a.n > 0) as usize;
+                            pins += (p.pinned != 0 && a.n > 0) as usize;
+                        }
+                    }
+                    p.make(l.as_slice()[rng.below(l.n)]);
+                }
+            }
+        }
+        assert!(seen > 200_000 && most > 80 && plain > 1000 && checks > 1000 && pins > 1000, "{seen} {most} {plain} {checks} {pins}");
+    }
+
     /// The same moves as `gen_quiets_plain`, in the same order, with the same scores.
     #[cfg(target_feature = "avx2")]
     #[test]
@@ -875,8 +1003,14 @@ mod tests {
                     let before = rng.below(9);
                     let mut both = [0, 1].map(|_| Picker { n: before, ..Picker::new(Mode::Main, tt, killer, 0) });
                     both[0].gen_quiets_plain(&p, &h, &c, &ni, w);
-                    both[1].gen_quiets_fast(&p, &h, &c, &ni, w);
+                    let _best = both[1].gen_quiets_fast(&p, &h, &c, &ni, w);
                     let [a, b] = &both;
+                    #[cfg(all(target_feature = "bmi2", target_feature = "avx512bw", target_feature = "avx512vbmi", target_feature = "avx512vbmi2", target_feature = "avx512bitalg"))]
+                    {
+                        // SAFETY: as below.
+                        let largest = (before..a.n).map(|i| unsafe { a.s[i].assume_init() }).max();
+                        assert_eq!(_best, largest.unwrap_or(NOT_KNOWN), "{}", p.fen());
+                    }
                     assert_eq!((a.n, a.cur), (b.n, b.cur), "{}", p.fen());
                     for i in before..a.n {
                         // SAFETY: both have written these entries.

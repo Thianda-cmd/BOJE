@@ -35,6 +35,9 @@ Everything is computed twice, as White and as Black see the board. For the view 
 
 One of eight sets of last layers is chosen by the number of men: `min(7, (men - 2) / 4)`.
 
+The last neurons may also see relations between the men, for example that one protects another:
+[RELATIONS.md](RELATIONS.md).
+
 ## Format 3 (`BOJENET3`), used by the network that comes with BOJE
 
 **Sums.** Each view has L1 sums (i16): the bias plus the rows of all inputs that are on.
@@ -61,6 +64,18 @@ multiply-add, so that every computer gets the same evaluation:
     t[i] += t[i + 2] for i < 2;    t[0] += t[1]
     evaluation = (i32)((t[0] + b4) * 400)
 
+**Third layer** (L3 = 32; the network that comes with BOJE has one). It reads the 32 numbers
+x = (min(max(y, 0), 1), min(y * y, 1)) of the second layer. The file has 32-bit floating point numbers;
+the program works with whole numbers, whose sums are exact in any order:
+
+    X[j] = x[j] * 4096, the nearest whole number (the even one of two)
+    step = the largest |w3[r][j]| of neuron r / 16383       (64-bit; if it is 0, all W are 0)
+    W[j] = w3[r][j] / step, the nearest whole number (halves away from zero)
+    z[r] = min(max(b3[r] + (f32)(sum over j of X[j] * W[j]) * (f32)(step / 4096), 0), 1)
+
+Then t[i] begins with z[i] * w4[i] + z[i + 16] * w4[i + 16], and the two terms of y above are added one
+after the other, with w4[32 + i] and w4[48 + i].
+
 ### The file
 
 | at | size | what |
@@ -70,16 +85,17 @@ multiply-add, so that every computer gets the same evaluation:
 | 20 | 4 | flags, 1: files are mirrored (always) |
 | 24, 28, 32 | 4 each | 255, 254, 400 |
 | 36 | 64 | king bucket for each square of the king, after step 1 |
-| 100, 104 | 4 each | 16 (neurons of the second layer), 0 |
+| 100, 104 | 4 each | 16 (neurons of the second layer), neurons of the third layer (0 or 32) |
 | 108 | 8 | 0, 1, 2, 1, 1, kind of rows (0 none, 4 attacked men, 16 facts), 0, K |
 | 116, 120 | 4 each | SW, and with kind 16 the sum of the numbers of the groups of facts |
 | 128 | | rows of the inputs: i8 [buckets * 768][L1] |
 | | | bias: i16 [L1] |
 | | | rows of the facts: i8 [rows][SW], the attacked men first, then the groups in the order of the table below |
-| | | for each of the 8 sets: w2 i8 [16][2 * L1], s2 f32 [16], b2 f32 [16], w4 f32 [32], b4 f32 |
+| | | for each of the 8 sets: w2 i8 [16][2 * L1], s2 f32 [16], b2 f32 [16], w3 f32 [L3][32], b3 f32 [L3], w4 f32 [L3 + 32], b4 f32 |
+| | | then perhaps the relations, see [RELATIONS.md](RELATIONS.md) |
 
-The network that comes with BOJE has L1 = 1024, 8 king buckets, K = 4, SW = 64 and the groups
-16 + 32 + 2048 + 4096 + 8192 + 16384.
+The network that comes with BOJE has L1 = 1024, 8 king buckets, K = 4, SW = 64, the groups
+16 + 32 + 2048 + 4096 + 8192 + 16384, L3 = 32, and true pairs and pawn pairs for its last 512 neurons.
 
 ### The facts
 

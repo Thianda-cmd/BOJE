@@ -63,7 +63,7 @@ pub fn attacked(p: &Position) -> [Attacked; 2] {
             let pawns = pawn_set_attacks(c, men(PAWN));
             let minor = pawns | knight_set_attacks(men(KNIGHT)) | diagonals;
             let rook = minor | lines;
-            Attacked { by: [pawns, minor, rook, rook | by_queen | tb.king[p.king_sq(c)]] }
+            Attacked { by: [pawns, minor, rook, rook | by_queen | tb.king(p.king_sq(c))] }
         })
     }
 }
@@ -102,7 +102,7 @@ pub fn attacked_fill(p: &Position) -> [Attacked; 2] {
         }
         let rook = minor | if rooks != 0 { lines(rooks) } else { 0 };
         let queen = if queens != 0 { lines(queens) | diagonals(queens) } else { 0 };
-        Attacked { by: [pawns, minor, rook, rook | queen | tb.king[p.king_sq(c)]] }
+        Attacked { by: [pawns, minor, rook, rook | queen | tb.king(p.king_sq(c))] }
     })
 }
 
@@ -123,7 +123,7 @@ pub fn attacked_plain(p: &Position) -> [Attacked; 2] {
         while b != 0 {
             rook |= rook_attacks(pop(&mut b), occ);
         }
-        let mut all = rook | tb.king[p.king_sq(c)];
+        let mut all = rook | tb.king(p.king_sq(c));
         let mut b = own & p.types[QUEEN];
         while b != 0 {
             let s = pop(&mut b);

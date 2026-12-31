@@ -346,6 +346,7 @@ pub fn deepen(output: &str, target: u64, threads: usize, nodes: u64, seed: u64, 
                     // What was a good move in another game misleads a small search: with old
                     // histories its error is five times as large (0.0158 against 0.0032).
                     s.hist.forget_moves();
+                    s.hist.begin(s.p.init_cont, s.p.init_pawn, s.p.init_cap);
                     s.hist.forget_corrections();
                     // Neighbours of one position share much of their search tree.
                     for k in 0..6 {

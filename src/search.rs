@@ -10,6 +10,7 @@ use crate::nnue::{Net, NnState};
 use crate::params::{self, Tuned};
 use crate::picker::*;
 use crate::position::*;
+use crate::rel::RELW;
 use crate::tt::{self, TT};
 use crate::types::*;
 use crate::util::{zeroed_box, Clock};
@@ -57,6 +58,8 @@ pub struct Limits {
     pub infinite: bool,
     pub ponder: bool,
     pub searchmoves: Vec<Move>,
+    /// A clock that counts positions, for tests: so many of them are a millisecond; 0 = the real clock.
+    pub per_ms: u64,
 }
 
 impl Default for Limits {
@@ -72,6 +75,7 @@ impl Default for Limits {
             infinite: false,
             ponder: false,
             searchmoves: Vec::new(),
+            per_ms: 0,
         }
     }
 }
@@ -218,6 +222,8 @@ pub struct Searcher<const SET: usize = 0> {
     pub force_hce: bool,
     /// A playing style is switched on; it favours the side to move at the root.
     styled: bool,
+    /// Nothing has been searched yet in this game: the records of the moves still have to get the values with which a game begins.
+    fresh: bool,
     root_stm: usize,
     last_root_stm: usize,
     pub id: usize,
@@ -237,10 +243,15 @@ pub struct Searcher<const SET: usize = 0> {
     cw: [i32; 5],
 
     pub nodes: u64,
+    /// For tests/tree.rs: a number made from all positions visited, in their order.
+    #[cfg(any(feature = "same", feature = "check"))]
+    pub trail: u64,
     seldepth: usize,
     cur_depth: i32,
     stopped: bool,
     nmp_min: usize,
+    /// The position we expect at our next move: after our move and the reply we foresee. 0 = nothing.
+    expect: u64,
     pub lim: Limits,
     start: Clock,
     soft_ms: f64,
@@ -289,6 +300,7 @@ impl Searcher {
             harvest: None,
             force_hce: false,
             styled: false,
+            fresh: true,
             root_stm: 0,
             last_root_stm: 2,
             id,
@@ -304,10 +316,13 @@ impl Searcher {
             lmr: zeroed_box(),
             cw: [0; 5],
             nodes: 0,
+            #[cfg(any(feature = "same", feature = "check"))]
+            trail: 0,
             seldepth: 0,
             cur_depth: 1,
             stopped: false,
             nmp_min: 0,
+            expect: 0,
             lim: Limits::default(),
             start: Clock::now(),
             soft_ms: f64::MAX,
@@ -373,7 +388,9 @@ impl<const SET: usize> Searcher<SET> {
 
     pub fn new_game(&mut self) {
         self.hist = zeroed_box();
+        self.fresh = true;
         self.nn.clear_cache();
+        self.expect = 0;
     }
 
     pub fn set_net(&mut self, n: &'static Net) {
@@ -389,11 +406,58 @@ impl<const SET: usize> Searcher<SET> {
             }
         }
         let mut v = if self.nn.active() && !self.force_hce { self.nn.evaluate(p) } else { hce::evaluate(p) };
+        #[cfg(feature = "check")]
+        if self.nn.active() && !self.force_hce {
+            crate::check::look(&self.nn, p, false, v);
+        }
         if self.styled {
             let b = crate::style::bonus(p, self.root_stm, self.p.agg_king, self.p.agg_keep, self.p.agg_sac);
             v += if p.stm as usize == self.root_stm { b } else { -b };
         }
         v.clamp(-hce::KNOWN + 1, hce::KNOWN - 1)
+    }
+
+    /// Does a cheap look without the relations between the men come first, and is it the network's word alone?
+    #[inline(always)]
+    fn two_looks(&self, p: &Position) -> bool {
+        self.nn.two_looks() && !self.force_hce && !self.styled && p.colors[0].count_ones() > 1 && p.colors[1].count_ones() > 1
+    }
+
+    /// The value of a cheap look, with its mark (tt.rs).
+    fn cheap_look(&mut self, p: &Position) -> i32 {
+        let v = self.nn.first_look(p);
+        #[cfg(feature = "check")]
+        crate::check::look(&self.nn, p, true, v);
+        tt::mark(v.clamp(-hce::KNOWN + 1, hce::KNOWN - 1))
+    }
+
+    /// The raw evaluation after the full look, if that is needed: a cheap one is enough if its value lies further than `margin`
+    /// outside the window. `known`: what the hash table has, `corr`: the learned correction.
+    #[inline(always)]
+    fn full_if_needed(&mut self, p: &Position, known: i32, raw: i32, corr: i32, (alpha, beta): (i32, i32), margin: i32) -> i32 {
+        let (first, cheap) = tt::unmark(raw);
+        #[cfg(feature = "check")]
+        if known == NO_EVAL {
+            crate::check::note(p, cheap, first);
+        } else if !self.force_hce && !self.styled {
+            crate::check::from_table(&self.nn, p, cheap, first);
+        }
+        if !cheap {
+            return raw;
+        }
+        let stat = self.adjust(first, corr, p);
+        if stat - margin >= beta || stat + margin <= alpha {
+            return raw;
+        }
+        let v = self.evaluate(p);
+        #[cfg(feature = "check")]
+        crate::check::note(p, false, v);
+        #[cfg(feature = "same")]
+        let v = if known != NO_EVAL { crate::check::believe(&self.nn, p, first, v) } else { v };
+        if known != NO_EVAL {
+            self.sh.tt.full_look(p.key, v);
+        }
+        v
     }
 
     /// `Position::node_info`, using what the evaluation has already found out.
@@ -419,7 +483,7 @@ impl<const SET: usize> Searcher<SET> {
         // Pawns count little, pieces a lot: attacks need them.
         // What is won by rule stays won; only the details fade.
         let known = raw / hce::KNOWN * hce::KNOWN;
-        let mut v = (raw - known) * (220 - (p.rule50 as i32).min(100)) / 220;
+        let mut v = (raw - known) * (self.p.r50_len - (p.rule50 as i32).min(100)) / self.p.r50_len;
         if self.p.mat_mul != 0 || self.p.mat_base != 1024 {
             let n = |b: Bb| b.count_ones() as i32;
             let m = n(p.types[KNIGHT] | p.types[BISHOP]) * 3 + n(p.types[ROOK]) * 5 + n(p.types[QUEEN]) * 9 + n(p.types[PAWN]);
@@ -462,6 +526,9 @@ impl<const SET: usize> Searcher<SET> {
     }
 
     pub fn elapsed(&self) -> f64 {
+        if self.lim.per_ms > 0 {
+            return self.nodes as f64 / self.lim.per_ms as f64;
+        }
         self.start.ms()
     }
 
@@ -494,22 +561,26 @@ impl<const SET: usize> Searcher<SET> {
     #[inline(always)]
     fn draw(&self, p: &Position) -> i32 {
         let d = self.p.agg_draw;
-        1 - (self.nodes & 2) as i32 + if p.stm as usize == self.root_stm { -d } else { d }
+        (if self.p.no_dice != 0 { 0 } else { 1 - (self.nodes & 2) as i32 }) + if p.stm as usize == self.root_stm { -d } else { d }
     }
 
     #[inline(always)]
     fn make(&mut self, p: &Position, mv: Move, s: usize) -> Position {
         self.sh.tt.prefetch(p.key_after(mv));
-        let mut c = *p;
         self.ss[s].mv = mv;
         self.ss[s].pc = pc_to(p, mv);
         self.ss[s].quiet = !mv.is_noisy();
         self.ss[s].victim = p.captured(mv) as u8;
         self.nn.push(p, mv);
-        c.make(mv);
+        self.nn.ask_at_the_move();
+        let c = p.after(mv);
         self.hist.prefetch_correction(&c, self.ss[s].pc, self.ss[s - 1].pc);
         self.keys.push(c.key);
         self.nodes += 1;
+        #[cfg(any(feature = "same", feature = "check"))]
+        {
+            self.trail = (self.trail ^ c.key).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
+        }
         c
     }
 
@@ -532,7 +603,8 @@ impl<const SET: usize> Searcher<SET> {
             as i32
             + h.cont[c.c1][ix] as i32
             + h.cont[c.c2][ix] as i32
-            + h.pawn[c.pawn][ix] as i32
+            + if self.p.no_pawnhist != 0 { 0 } else { h.pawn[c.pawn][ix] as i32 }
+            + if self.p.hist_c4 != 0 { h.cont[c.c4][ix] as i32 * self.p.hist_c4 / 64 } else { 0 }
     }
 
     #[inline(always)]
@@ -546,11 +618,13 @@ impl<const SET: usize> Searcher<SET> {
         );
         grav(&mut h.cont[c.c1][ix], b);
         grav(&mut h.cont[c.c2][ix], b);
-        grav(&mut h.cont[c.c4][ix], b / 2);
+        grav(&mut h.cont[c.c4][ix], b * self.p.c4_learn / 64);
         if self.p.ord_c6 > 0 {
             grav(&mut h.cont[c.c6][ix], b / 2);
         }
-        grav(&mut h.pawn[c.pawn][ix], b);
+        if self.p.no_pawnhist == 0 {
+            grav(&mut h.pawn[c.pawn][ix], b);
+        }
         if c.ply < LOW {
             grav(&mut h.low[c.ply][mv.from_to()], b);
         }
@@ -562,7 +636,7 @@ impl<const SET: usize> Searcher<SET> {
         let before = self.ss[s - 2].pc;
         grav(&mut self.hist.cont[before][prev.pc], b);
         let (f, t) = prev.danger;
-        grav(&mut self.hist.main[us ^ 1][f as usize][t as usize][prev.mv.from_to()], b / 2);
+        grav(&mut self.hist.main[us ^ 1][f as usize][t as usize][prev.mv.from_to()], b * self.p.prev_half / 64);
     }
 
     #[inline(always)]
@@ -645,7 +719,7 @@ impl<const SET: usize> Searcher<SET> {
             tt_score = from_tt(h.score, ply);
             tt_depth = h.depth;
             tt_bound = h.bound;
-            tt_pv |= h.pv;
+            tt_pv |= h.pv && self.p.no_ttpv == 0;
             tt_eval = h.eval;
         }
         if root {
@@ -663,12 +737,12 @@ impl<const SET: usize> Searcher<SET> {
         if !PV
             && !singular
             && tt_bound != tt::NONE
-            && tt_depth >= depth
+            && tt_depth >= depth + (self.p.tt_high != 0 && tt_score >= beta) as i32
             && (self.p.tt_node == 0 || cut == (tt_score >= beta) || depth > 5)
             && tt_bound & (if tt_score >= beta { tt::LOWER } else { tt::UPPER }) != 0
             && p.rule50 < 90
         {
-            if tt_score >= beta && tt_move.is_some() && !tt_move.is_noisy() {
+            if tt_score >= beta && tt_move.is_some() && !tt_move.is_noisy() && self.p.no_ttpraise == 0 {
                 let ni = self.node_info(p);
                 let c = self.ctx(p, s);
                 let b = (self.p.hb_mul * depth).min(self.p.hb_max);
@@ -700,6 +774,12 @@ impl<const SET: usize> Searcher<SET> {
             self.ss[s].tt_pv = tt_pv;
         }
 
+        // Will passing be tried? Then its hash entry is on its way while this position is evaluated: a pass is made in no time, so nothing else
+        // would hide the wait. (Good enough before the opponent's last move is mostly good enough now.)
+        if RELW > 0 && cut && !in_check && !singular && tt_eval == NO_EVAL && self.ss[s - 1].mv.is_some() && self.ss[s - 1].eval != NO_EVAL && -self.ss[s - 1].eval >= beta {
+            self.sh.tt.prefetch(p.key_after_null());
+        }
+
         // Static evaluation.
         let mut raw = NO_EVAL;
         let mut eval = NO_EVAL;
@@ -709,9 +789,15 @@ impl<const SET: usize> Searcher<SET> {
         } else if singular {
             eval = self.ss[s].eval;
         } else {
-            raw = if tt_eval != NO_EVAL { tt_eval } else { self.evaluate(p) };
+            raw = if tt_eval != NO_EVAL { tt_eval } else if RELW > 0 && self.two_looks(p) { self.cheap_look(p) } else { self.evaluate(p) };
             corr = self.hist.correction(p, self.ss[s - 1].pc, self.ss[s - 2].pc, &self.cw);
-            eval = self.adjust(raw, corr, p);
+            if (self.p.cor_pass | self.p.cor_shield | self.p.cor_tens) != 0 {
+                corr += self.hist.more_correction(p, [self.p.cor_pass, self.p.cor_shield, self.p.cor_tens]);
+            }
+            if RELW > 0 {
+                raw = self.full_if_needed(p, tt_eval, raw, corr, (alpha, beta), if depth <= 3 { self.p.look_low } else { self.p.look_deep });
+            }
+            eval = self.adjust(tt::unmark(raw).0, corr, p);
             self.ss[s].eval = eval;
             if hit.is_none() {
                 self.sh.tt.store(p.key, Move::NONE, 0, raw, 0, tt::NONE, tt_pv);
@@ -744,6 +830,9 @@ impl<const SET: usize> Searcher<SET> {
                 let b = (-self.p.hind_hist * (prev.eval + stat)).clamp(-1200, 1200);
                 let (f, t) = prev.danger;
                 grav(&mut self.hist.main[us ^ 1][f as usize][t as usize][prev.mv.from_to()], b);
+                if self.p.hind_more != 0 && prev.pc < NO_PC {
+                    grav(&mut self.hist.pawn[pawn_ix(p)][prev.pc], b * self.p.hind_more / 64);
+                }
             }
             // Depth changed in hindsight: after Stockfish.
             if prev.reduction >= self.p.hind_up && !worse {
@@ -765,8 +854,9 @@ impl<const SET: usize> Searcher<SET> {
                 }
             }
             // Reverse futility: so good that even a margin less is enough.
-            if !tt_pv && depth <= self.p.rfp_depth && beta > -MATE_BOUND && eval < MATE_BOUND {
+            if (!tt_pv || self.p.rfp_pv > 0) && depth <= self.p.rfp_depth && beta > -MATE_BOUND && eval < MATE_BOUND {
                 let m = self.p.rfp_base
+                    + if tt_pv { 1000 - self.p.rfp_pv } else { 0 }
                     + self.p.rfp_mul * depth
                     + if cut { 0 } else { self.p.rfp_all }
                     - self.p.rfp_imp * improving as i32
@@ -779,7 +869,7 @@ impl<const SET: usize> Searcher<SET> {
             }
             // Null move: if passing still beats beta, a real move will too.
             // (The conditions and the check at high depth: after Stockfish.)
-            if cut
+            if (cut || self.p.nmp_any != 0)
                 && prev.mv.is_some()
                 && eval >= beta
                 && stat >= beta - self.p.nmp_slope * depth + self.p.nmp_margin
@@ -787,7 +877,7 @@ impl<const SET: usize> Searcher<SET> {
                 && ply >= self.nmp_min
                 && p.has_pieces(us)
             {
-                let r = self.p.nmp_base + depth / self.p.nmp_div + ((eval - beta) / self.p.nmp_eval).min(3);
+                let r = self.p.nmp_base + depth / self.p.nmp_div + ((eval - beta) / self.p.nmp_eval).min(self.p.nmp_cap);
                 let mut c = *p;
                 c.make_null();
                 self.ss[s].mv = Move::NONE;
@@ -824,7 +914,7 @@ impl<const SET: usize> Searcher<SET> {
         // Without a hash move the ordering is poor; do not spend full depth.
         let shallow = self.p.iir_gap > 0 && !singular && !root && tt_depth + 17 - self.p.iir_gap < depth;
         if (PV || cut) && depth >= self.p.iir_depth && (tt_move.is_none() || shallow) {
-            depth -= 1;
+            depth -= 1 + (self.p.iir_two > 0 && cut && depth >= 17 - self.p.iir_two) as i32;
         }
 
         let ni = self.node_info(p);
@@ -870,7 +960,7 @@ impl<const SET: usize> Searcher<SET> {
         let mut noisies = [Move::NONE; 32];
         let (mut nq, mut nn) = (0, 0);
         let tt_noisy = tt_move.is_noisy();
-        let killer = self.ss[s].killer;
+        let killer = if self.p.no_killer != 0 { Move::NONE } else { self.ss[s].killer };
         let mut pk = Picker::new(Mode::Main, tt_move, killer, 0);
         // Late move pruning: how long to wait, in 1/64 of the usual.
         let mut wait = 64;
@@ -879,6 +969,9 @@ impl<const SET: usize> Searcher<SET> {
         }
         if !in_check {
             wait += self.p.lmp_eval * (stat - alpha).clamp(-400, 400) / 400;
+        }
+        if PV {
+            wait += self.p.lmp_pv;
         }
 
         loop {
@@ -911,14 +1004,15 @@ impl<const SET: usize> Searcher<SET> {
                 let ld = (depth - 1 - (r - hr) / 1024).max(0);
                 if quiet {
                     let lim =
-                        (self.p.lmp_base + self.p.lmp_mul * depth * depth) * wait / 64 / if improving { 64 } else { 128 };
+                        (self.p.lmp_base + self.p.lmp_mul * depth * depth) * wait / 64 / if self.p.lmp_same != 0 { 85 } else if improving { 64 } else { 128 };
                     if mc > lim {
                         stat!(21);
                         pk.skip_quiets = true;
                         continue;
                     }
                     let fv = stat + self.p.fp_base + self.p.fp_mul * ld + h * self.p.fp_hist / HMAX
-                        + if threat { self.p.thr_fut } else { 0 };
+                        + if threat { self.p.thr_fut } else { 0 }
+                        + corr.abs() / 512 * self.p.fp_corr / 64;
                     if !in_check && !check && ld <= self.p.fp_depth && fv <= alpha {
                         stat!(22);
                         if self.p.fut_floor != 0 && best < fv {
@@ -927,7 +1021,7 @@ impl<const SET: usize> Searcher<SET> {
                         pk.skip_quiets = true;
                         continue;
                     }
-                    if ld <= 5 && h < -self.p.hp_mul * depth {
+                    if ld <= self.p.hp_depth && h < -self.p.hp_mul * depth {
                         stat!(23);
                         continue;
                     }
@@ -937,7 +1031,7 @@ impl<const SET: usize> Searcher<SET> {
                     }
                 } else {
                     let fv = stat + self.p.cfp_base + self.p.cfp_mul * ld + SEE_VAL[p.captured(mv)] * 2 + h / 64;
-                    if !in_check && !check && ld <= 6 && !mv.is_promo() && fv <= alpha {
+                    if !in_check && !check && ld <= self.p.cfp_depth && !mv.is_promo() && fv <= alpha {
                         if self.p.fut_floor != 0 && best < fv {
                             best = fv;
                         }
@@ -956,14 +1050,14 @@ impl<const SET: usize> Searcher<SET> {
                 && !root
                 && !singular
                 && depth >= self.p.se_depth + tt_pv as i32
-                && tt_depth >= depth - 3
+                && tt_depth >= depth - self.p.se_ttd
                 && tt_bound & tt::LOWER != 0
                 && tt_score.abs() < MATE_BOUND
                 && ply < 2 * self.cur_depth as usize
             {
-                let sb = tt_score - depth * self.p.se_mul / 64;
+                let sb = tt_score - depth * (self.p.se_mul + if tt_pv && !PV { self.p.se_ttpv } else { 0 }) / 64;
                 self.ss[s].excluded = mv;
-                let v = self.search::<false>(p, sb - 1, sb, (depth - 1) / 2, ply, cut);
+                let v = self.search::<false>(p, sb - 1, sb, (depth - 1) * self.p.se_half / 64, ply, cut);
                 self.ss[s].excluded = Move::NONE;
                 if self.stopped {
                     return 0;
@@ -976,7 +1070,7 @@ impl<const SET: usize> Searcher<SET> {
                         depth += 1;
                     }
                     let more = if PV { 200 - self.p.se_pv } else { 0 };
-                    let double = self.p.se_double + more + if quiet { 0 } else { self.p.se_dnoisy };
+                    let double = self.p.se_double + more + if quiet { 0 } else { self.p.se_dnoisy } - corr.abs() / 512 * self.p.se_corr / 64;
                     if (!PV || self.p.se_pv > 0) && v < sb - double && self.ss[s].exts < self.p.se_limit {
                         stat!(18);
                         ext = 2;
@@ -985,7 +1079,7 @@ impl<const SET: usize> Searcher<SET> {
                             ext = 3;
                         }
                     }
-                } else if v >= beta && v.abs() < MATE_BOUND {
+                } else if v >= beta && v.abs() < MATE_BOUND && self.p.no_multicut == 0 {
                     // Several moves beat beta: cut without searching deeper.
                     stat!(19);
                     return v;
@@ -993,6 +1087,13 @@ impl<const SET: usize> Searcher<SET> {
                     ext = -self.p.se_neg_tt;
                 } else if cut {
                     ext = -self.p.se_neg_cut;
+                }
+            }
+
+            if PV && !root && ext == 0 && (self.p.chk_ext | self.p.recap_ext) != 0 && mc == 1 {
+                let again = self.p.recap_ext != 0 && !quiet && prev.mv.is_some() && !prev.quiet && mv.to() == prev.mv.to();
+                if (self.p.chk_ext != 0 && check || again) && ply < 2 * self.cur_depth as usize && p.see_ge_at(mv, 0, &ni) {
+                    ext = 1;
                 }
             }
 
@@ -1010,7 +1111,7 @@ impl<const SET: usize> Searcher<SET> {
             let mut nd = depth - 1 + ext;
             let mut v = 0;
 
-            if depth >= 2 && mc > 1 + root as i32 {
+            if depth >= 2 && mc > 1 + if root { self.p.root_full } else { 0 } {
                 if tt_pv {
                     r -= self.p.lmr_pv;
                 }
@@ -1026,13 +1127,14 @@ impl<const SET: usize> Searcher<SET> {
                 if check {
                     r -= self.p.lmr_check;
                 }
-                if self.ss[s + 1].cutoffs > 2 {
+                if self.ss[s + 1].cutoffs > self.p.cutoff_n {
                     r += self.p.lmr_cutoffs;
                 }
                 if mv == killer {
                     r -= self.p.lmr_killer;
                 }
                 r -= corr.abs() / 512 * self.p.lmr_corr;
+                r += self.p.lmr_sa + self.p.lmr_sb + self.p.lmr_sc;
                 r -= hr;
                 if tt_depth >= depth {
                     r -= self.p.lmr_ttdepth;
@@ -1054,9 +1156,38 @@ impl<const SET: usize> Searcher<SET> {
                 }
                 if !in_check {
                     r -= self.p.lmr_eval * (stat - alpha).clamp(-400, 400) / 400;
+                    if self.p.lmr_rise != 0 && self.ss[s - 2].eval != NO_EVAL {
+                        r -= self.p.lmr_rise * (stat - self.ss[s - 2].eval).clamp(-200, 200) / 200;
+                    }
+                }
+                if self.p.lmr_bad != 0 && !quiet && pk.in_bad_captures() {
+                    r += self.p.lmr_bad;
                 }
 
                 r += self.p.lmr_phist * prev.record / HMAX;
+                if quiet {
+                    let ours = self.ss[s - 2].mv;
+                    if self.p.undo != 0 && ours.is_some() && mv.from() == ours.to() && mv.to() == ours.from() {
+                        r += self.p.undo;
+                    }
+                    let pt = (p.board[mv.from()] & 7) as usize;
+                    if self.p.esc_lmr != 0 && has([0, ni.by_pawn, ni.by_pawn, ni.by_minor, ni.by_rook, 0][pt], mv.from()) {
+                        r -= self.p.esc_lmr;
+                    }
+                    if self.p.push_lmr != 0 && pt == PAWN && (if us == 0 { mv.to() >> 3 } else { 7 - (mv.to() >> 3) }) >= 5 {
+                        r -= self.p.push_lmr;
+                    }
+                } else if self.p.lmr_vic != 0 {
+                    r -= self.p.lmr_vic * SEE_VAL[p.captured(mv)] / 100;
+                }
+                if !PV && !cut {
+                    if self.p.cutoff_all != 0 && self.ss[s + 1].cutoffs > self.p.cutoff_n {
+                        r += self.p.cutoff_all;
+                    }
+                    if self.p.all_scale != 0 {
+                        r += r * self.p.all_scale / (256 * depth + 254);
+                    }
+                }
                 if threat {
                     r -= self.p.thr_lmr;
                 }
@@ -1069,7 +1200,7 @@ impl<const SET: usize> Searcher<SET> {
                 };
 
                 // Never reduce into quiescence; PV nodes may even gain a ply.
-                let rd = if nd <= 1 { nd } else { (nd - plies).clamp(1, nd + PV as i32) };
+                let rd = if nd <= 1 { nd } else { (nd - plies).clamp(1, nd + (PV || self.p.lmr_ext != 0) as i32) };
                 self.ss[s].reduction = nd - rd;
                 v = -self.search::<false>(&c, -alpha - 1, -alpha, rd, ply + 1, true);
                 self.ss[s].reduction = 0;
@@ -1087,7 +1218,13 @@ impl<const SET: usize> Searcher<SET> {
                     stat!(15, v > alpha);
                     if quiet {
                         let ix = self.ss[s].pc;
-                        let b = if v >= beta { (self.p.hb_mul * nd).min(self.p.hb_max) } else { 0 };
+                        let b = if v >= beta {
+                            if self.p.no_postbonus != 0 { 0 } else { (self.p.hb_mul * nd).min(self.p.hb_max) }
+                        } else if v <= alpha {
+                            -(self.p.post_bad * nd).min(self.p.hm_max)
+                        } else {
+                            0
+                        };
                         grav(&mut self.hist.cont[ctx.c1][ix], b);
                     }
                 }
@@ -1130,7 +1267,7 @@ impl<const SET: usize> Searcher<SET> {
                     alpha = v;
                     // Later moves are unlikely to improve again.
                     // (After Stockfish.)
-                    if depth > 2 && depth < 14 && v.abs() < MATE_BOUND {
+                    if depth > 2 && depth < self.p.alpha_to && v.abs() < MATE_BOUND {
                         depth = (depth - self.p.alpha_red).max(1);
                     }
                 }
@@ -1161,16 +1298,17 @@ impl<const SET: usize> Searcher<SET> {
         stat!(31, best < beta);
         // Learn from the result.
         if best_move.is_some() {
-            let b = (self.p.hb_mul * depth - 60).min(self.p.hb_max);
-            let m = (self.p.hm_mul * depth - 60).min(self.p.hm_max);
+            let far = (self.p.bonus_far > 0 && best >= beta + 1000 - self.p.bonus_far) as i32;
+            let b = (self.p.hb_mul * (depth + far) - self.p.bonus_off).min(self.p.hb_max);
+            let m = (self.p.hm_mul * depth - self.p.bonus_off).min(self.p.hm_max);
             if !best_move.is_noisy() {
                 self.ss[s].killer = best_move;
                 // A quick cutoff at depth 1 proves little.
-                if depth > 1 || nq > 0 {
+                if depth > 1 || nq > 0 || self.p.quick_cut != 0 {
                     self.bump_quiet(p, &ctx, &ni, best_move, b);
                 }
-                for &q in &quiets[..nq] {
-                    self.bump_quiet(p, &ctx, &ni, q, -m);
+                for (i, &q) in quiets[..nq].iter().enumerate() {
+                    self.bump_quiet(p, &ctx, &ni, q, -m + m * (self.p.malus_less * i as i32).min(384) / 512);
                 }
             } else {
                 self.bump_noisy(p, best_move, b);
@@ -1214,7 +1352,7 @@ impl<const SET: usize> Searcher<SET> {
         }
         // A score above beta is drawn towards it: after Stockfish.
         if best >= beta && best.abs() < MATE_BOUND && beta.abs() < MATE_BOUND {
-            best = (best * depth + beta) / (depth + 1);
+            best = (best * depth * 64 + beta * self.p.hi_beta) / (depth * 64 + self.p.hi_beta);
         }
 
         if !singular {
@@ -1230,19 +1368,25 @@ impl<const SET: usize> Searcher<SET> {
             }
             if let Some(h) = &mut self.harvest {
                 if depth0 >= h.min_depth && !root && !in_check && !best_move.is_noisy() && best.abs() < 8000 {
-                    h.offer(p, best, raw, bound, depth0);
+                    // (Without the mark of a cheap look, which means nothing outside the hash table.)
+                    h.offer(p, best, tt::unmark(raw).0, bound, depth0);
                 }
             }
             if !(root && !self.root_skip.is_empty()) {
                 self.sh.tt.store(p.key, best_move, to_tt(best, ply), raw, depth, bound, tt_pv);
             }
             if !in_check
+                // (In a program with the feature "same" the cheap look is the only one that says anything.)
+                && (!tt::unmark(raw).1 || cfg!(feature = "same"))
                 && !best_move.is_noisy()
                 && !(bound == tt::LOWER && best <= stat)
                 && !(bound == tt::UPPER && best >= stat)
             {
                 let (m1, m2) = (self.ss[s - 1].pc, self.ss[s - 2].pc);
-                self.hist.update_correction(p, m1, m2, best - stat, depth);
+                self.hist.update_correction(p, m1, m2, (best - stat) * depth / self.p.cor_rate);
+                if (self.p.cor_pass | self.p.cor_shield | self.p.cor_tens) != 0 {
+                    self.hist.update_more(p, [self.p.cor_pass, self.p.cor_shield, self.p.cor_tens], (best - stat) * depth / self.p.cor_rate);
+                }
             }
         }
         best
@@ -1296,7 +1440,7 @@ impl<const SET: usize> Searcher<SET> {
             tt_move = h.mv;
             tt_score = from_tt(h.score, ply);
             tt_bound = h.bound;
-            tt_pv |= h.pv;
+            tt_pv |= h.pv && self.p.no_ttpv == 0;
             tt_eval = h.eval;
             if !PV
                 && tt_bound != tt::NONE
@@ -1314,9 +1458,15 @@ impl<const SET: usize> Searcher<SET> {
             fut = -INF;
             self.ss[s].eval = NO_EVAL;
         } else {
-            raw = if tt_eval != NO_EVAL { tt_eval } else { self.evaluate(p) };
-            let corr = self.hist.correction(p, self.ss[s - 1].pc, self.ss[s - 2].pc, &self.cw);
-            let stat = self.adjust(raw, corr, p) + self.p.leaf_up;
+            raw = if tt_eval != NO_EVAL { tt_eval } else if RELW > 0 && self.two_looks(p) { self.cheap_look(p) } else { self.evaluate(p) };
+            let mut corr = self.hist.correction(p, self.ss[s - 1].pc, self.ss[s - 2].pc, &self.cw);
+            if (self.p.cor_pass | self.p.cor_shield | self.p.cor_tens) != 0 {
+                corr += self.hist.more_correction(p, [self.p.cor_pass, self.p.cor_shield, self.p.cor_tens]);
+            }
+            if RELW > 0 {
+                raw = self.full_if_needed(p, tt_eval, raw, corr, (alpha, beta), self.p.look_qs);
+            }
+            let stat = self.adjust(tt::unmark(raw).0, corr, p) + self.p.leaf_up;
             self.ss[s].eval = stat;
             best = stat;
             if tt_bound != tt::NONE
@@ -1330,7 +1480,7 @@ impl<const SET: usize> Searcher<SET> {
                 if hit.is_none() {
                     self.sh.tt.store(p.key, Move::NONE, to_tt(best, ply), raw, 0, tt::LOWER, false);
                 }
-                return if best.abs() < MATE_BOUND { (best + beta) / 2 } else { best };
+                return if best.abs() < MATE_BOUND { (best * 64 + beta * self.p.qs_beta) / (64 + self.p.qs_beta) } else { best };
             }
             alpha = alpha.max(best);
             fut = stat + self.p.qs_fut;
@@ -1404,7 +1554,7 @@ impl<const SET: usize> Searcher<SET> {
             best = floor;
         }
         if best >= beta && best.abs() < MATE_BOUND {
-            best = (best + beta) / 2;
+            best = (best * 64 + beta * self.p.qs_beta) / (64 + self.p.qs_beta);
         }
         let bound = if best >= beta { tt::LOWER } else { tt::UPPER };
         self.sh.tt.store(p.key, best_move, to_tt(best, ply), raw, 0, bound, tt_pv);
@@ -1432,12 +1582,20 @@ impl<const SET: usize> Searcher<SET> {
             } else {
                 // Fewer moves are left as the game goes on, down to a constant.
                 let g = (p.ply as f64 / 2.0).min(40.0);
-                let left = (self.p.tm_div as f64 / 10.0 - g * part(self.p.tm_slope)).max(3.0);
+                let left = (self.p.tm_div as f64 / 10.0 - g * part(self.p.tm_slope)).max(self.p.tm_least as f64);
                 // No increment, or a tiny one (the clock holds 150 to 300 of them): the clock alone must
                 // last to the end.
                 let alone = ((t / inc.max(0.1) - 150.0) / 150.0).clamp(0.0, 1.0);
                 let left = left.max(self.p.tm_dead as f64 * alone);
                 (t / left + inc * part(self.p.tm_incr), t * 0.55)
+            };
+            let opt = match self.lim.time[us ^ 1] {
+                Some(theirs) if self.p.tm_lead != 0 => {
+                    // Twice the other clock (or half of it) is the full effect.
+                    let (mine, theirs) = (self.lim.time[us].unwrap_or(1).max(1) as f64, theirs.max(1) as f64);
+                    opt * (1.0 + part(self.p.tm_lead) * (mine / theirs).log2().clamp(-1.0, 1.0))
+                }
+                _ => opt,
             };
             self.soft_ms = (opt * self.p.tm_base as f64 / 100.0).min(max);
             self.hard_ms = self.hard_ms.min((self.soft_ms * part(self.p.tm_hard)).min(max)).max(1.0);
@@ -1469,9 +1627,20 @@ impl<const SET: usize> Searcher<SET> {
         self.ss.fill(SS0);
         self.root_nodes.fill(0);
         self.hist.low.iter_mut().for_each(|t| t.fill(0));
+        if std::mem::take(&mut self.fresh) {
+            self.hist.begin(self.p.init_cont, self.p.init_pawn, self.p.init_cap);
+        }
         self.hist.fade(self.p.fade_main, self.p.fade_cont, self.p.fade_cap, self.p.fade_pawn);
         self.nn.reset(p);
         self.set_time(p);
+        let f_surp = if self.p.tm_surp == 0 || self.expect == 0 {
+            1.0
+        } else if self.expect == p.key {
+            1.0 - self.p.tm_surp as f64 * 0.8 / 100.0
+        } else {
+            1.0 + self.p.tm_surp as f64 / 100.0
+        };
+        self.expect = 0;
 
         self.root_moves = p.legal_moves().as_slice().to_vec();
         if !lim.searchmoves.is_empty() {
@@ -1486,10 +1655,22 @@ impl<const SET: usize> Searcher<SET> {
 
         let mut stable = 0;
         let mut last_best = Move::NONE;
+        // Running mean of the scores, for the centre of the next window.
+        let mut mean: Option<i32> = None;
         let mut last_score = 0;
         // Average change of the score from one iteration to the next, in 1/16.
         let (mut swing, mut before) = (16 * self.p.asp_delta, None);
-        for depth in 1..=lim.depth {
+        // Every round goes deeper than the last by `leap` plies once `leap_from` is reached. One ply each time is the public way (Slate and Atkin, 1977),
+        // from days when one more ply cost five times as much and doing all again a fifth. Today it costs 1.43 times as much, and 63% of all positions lay in
+        // rounds before the last (measured here; steps of two are known from Plaat's MTD(f), 1996).
+        let mut depth = 0;
+        loop {
+            let step = if depth >= self.p.leap_from { self.p.leap } else { 1 };
+            if depth >= lim.depth {
+                break;
+            }
+            // A depth that was asked for is searched, even if it lies inside a step.
+            depth = (depth + step).min(lim.depth);
             self.cur_depth = depth;
             self.seldepth = 0;
             self.root_skip.clear();
@@ -1501,8 +1682,13 @@ impl<const SET: usize> Searcher<SET> {
                     self.root_hint = Move::NONE;
                 }
                 self.root_best = Move::NONE;
-                let guess = self.lines[k].score;
-                let mut delta = self.p.asp_delta + guess.abs() / 90;
+                let mut guess = self.lines[k].score;
+                if self.p.asp_avg != 0 && k == 0 && guess.abs() < MATE_BOUND {
+                    if let Some(m) = mean {
+                        guess += (m - guess) * self.p.asp_avg / 64;
+                    }
+                }
+                let mut delta = self.p.asp_delta + guess.abs() / self.p.asp_by;
                 if self.p.asp_swing > 0 {
                     delta = (delta + self.p.asp_swing * (swing / 16 - self.p.asp_delta) / 64).max(4);
                 }
@@ -1519,19 +1705,19 @@ impl<const SET: usize> Searcher<SET> {
                         break;
                     }
                     if v <= a {
-                        b = (a + b) / 2;
+                        b = if self.p.asp_mid == 32 { (a + b) / 2 } else { a + (b - a) / 64 * self.p.asp_mid + (b - a) % 64 * self.p.asp_mid / 64 };
                         a = (v - delta).max(-INF);
                         fails = 0;
                     } else if v >= b {
                         // The new move goes first now, or it could be lost if time runs out.
                         self.root_hint = self.root_best;
                         b = (v + delta).min(INF);
-                        fails = (fails + 1).min(3);
+                        fails = if self.p.asp_keep != 0 { 0 } else { (fails + 1).min(3) };
                     } else {
                         self.root_score = v;
                         break;
                     }
-                    delta += delta / 2;
+                    delta += delta * self.p.asp_grow / 64;
                     if delta > 1500 {
                         a = -INF;
                         b = INF;
@@ -1587,13 +1773,15 @@ impl<const SET: usize> Searcher<SET> {
                 swing += ((now - x).abs().min(200) * 16 - swing) / 4;
             }
             before = Some(now);
+            mean = if now.abs() < MATE_BOUND { Some(mean.map_or(now, |m| (m + now) / 2)) } else { None };
             if self.id != 0 {
                 continue;
             }
 
             let l = &self.lines[0];
             if l.mv == last_best {
-                stable += 1;
+                // Counted in plies, not in rounds.
+                stable += step;
             } else {
                 stable = 0;
             }
@@ -1605,7 +1793,7 @@ impl<const SET: usize> Searcher<SET> {
                 let f_stab = 1.30 - self.p.tm_stab as f64 / 100.0 * stable.min(8) as f64;
                 let f_drop = 1.0 + self.p.tm_drop as f64 / 100.0 * drop as f64 / 250.0;
                 let f_node = 1.9 - self.p.tm_nodes as f64 / 100.0 * share;
-                let mut t = self.soft_ms * f_stab * f_drop.max(0.6) * f_node.max(0.4);
+                let mut t = self.soft_ms * f_stab * f_drop.max(0.6) * f_node.max(0.4) * f_surp;
                 if self.root_moves.len() == 1 {
                     t = t.min(50.0);
                 }
@@ -1623,6 +1811,16 @@ impl<const SET: usize> Searcher<SET> {
         }
         if self.sh.number.load(Relaxed) == self.number {
             self.sh.counters[self.id].0.store(self.nodes, Relaxed);
+        }
+        if self.p.tm_surp != 0 {
+            if let [first, reply, ..] = self.lines[0].pv[..] {
+                let mut c = *p;
+                c.make(first);
+                if c.is_legal(reply) {
+                    c.make(reply);
+                    self.expect = c.key;
+                }
+            }
         }
     }
 
@@ -1693,7 +1891,7 @@ mod tests {
         assert!(clock_after(200, 5e3, 50, 25.0) > 0.0);
     }
 
-    /// With the usual increments the first move gets clock / 27 + 3/4 of the increment.
+    /// With the usual increments the first move gets clock / (tm_div / 10) and tm_incr percent of the increment, tm_base percent of both: with version 19's numbers clock / 27 + 3/4 of the increment.
     #[test]
     fn normal_time_with_increment() {
         crate::init();
@@ -1701,7 +1899,62 @@ mod tests {
         for (base, inc) in [(5000, 50), (60_000, 600), (180_000, 2000)] {
             s.lim = Limits { time: [Some(base); 2], inc: [inc; 2], ..Limits::default() };
             s.set_time(&Position::start());
-            assert!((s.soft_ms - (base - 20) as f64 / 27.0 - 0.75 * inc as f64).abs() < 1e-6);
+            let part = |percent: i32| percent as f64 / 100.0;
+            let want = ((base - 20) as f64 / (s.p.tm_div as f64 / 10.0) + part(s.p.tm_incr) * inc as f64) * part(s.p.tm_base);
+            assert!((s.soft_ms - want).abs() < 1e-6, "{base}+{inc}: {} and not {want}", s.soft_ms);
         }
+    }
+    /// A lead on the clock: twice the other's clock gives the full share more, half of it as much less, an equal clock nothing.
+    #[test]
+    fn a_lead_on_the_clock() {
+        crate::init();
+        let mut s = Searcher::new(0, Arc::new(Shared::new(1, 1)));
+        let mut soft = |lead: i32, mine: u64, theirs: u64| {
+            s.p.tm_lead = lead;
+            s.lim = Limits { time: [Some(mine), Some(theirs)], inc: [50; 2], ..Limits::default() };
+            s.set_time(&Position::start());
+            s.soft_ms
+        };
+        let plain = soft(0, 4000, 1000);
+        assert!(soft(20, 4000, 4000) == plain && soft(0, 4000, 9000) == plain);
+        for (theirs, factor) in [(1000, 1.2), (2000, 1.2), (8000, 0.8), (90000, 0.8)] {
+            assert!((soft(20, 4000, theirs) / plain - factor).abs() < 1e-9, "{theirs}");
+        }
+    }
+
+    /// After the expected reply less time, after another one more, on a clock that counts positions; and off, nothing at all.
+    #[test]
+    fn a_surprise() {
+        crate::init();
+        let (start, mut used) = (Position::start(), Vec::new());
+        for (surp, foreseen) in [(0, true), (0, false), (60, true), (60, false)] {
+            let mut s = Searcher::new(0, Arc::new(Shared::new(4, 1)));
+            s.quiet_output = true;
+            s.p.tm_surp = surp;
+            // The other numbers of the clock as they were when this test was written: it asks about the surprise and nothing else.
+            for (k, v) in [("tm_div", 270), ("tm_slope", 15), ("tm_incr", 75), ("tm_least", 3), ("tm_stab", 7), ("tm_nodes", 135), ("tm_drop", 100), ("tm_base", 100), ("tm_hard", 450)] {
+                assert!(s.p.set(k, v));
+            }
+            // And rounds of one ply, where the engine knows larger steps.
+            let _ = s.p.set("leap", 1);
+            let lim = Limits { time: [Some(20_000); 2], inc: [200; 2], per_ms: 100, ..Limits::default() };
+            s.go(&start, &[start.key], &lim, Clock::now());
+            let pv = s.lines[0].pv.clone();
+            assert!(pv.len() > 1);
+            let mut p = start;
+            p.make(pv[0]);
+            let other = *p.legal_moves().as_slice().iter().find(|m| **m != pv[1]).unwrap();
+            let expected = s.expect;
+            p.make(if foreseen { pv[1] } else { other });
+            assert_eq!(expected, if surp == 0 { 0 } else if foreseen { p.key } else { expected });
+            assert!(foreseen || expected != p.key);
+            // The same position from empty tables, only the expectation differs.
+            s.sh.tt.clear();
+            s.new_game();
+            s.expect = expected;
+            s.go(&p, &[p.key], &lim, Clock::now());
+            used.push(s.nodes);
+        }
+        assert!(used[2] < used[0] && used[3] > used[1], "{used:?}");
     }
 }

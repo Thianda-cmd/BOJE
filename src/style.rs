@@ -19,7 +19,7 @@ pub fn pressure(p: &Position, c: usize) -> i32 {
     let occ = p.occ();
     let own = p.colors[c];
     let k = p.king_sq(c ^ 1);
-    let ring = tb.king[k] | bit(k);
+    let ring = tb.king(k) | bit(k);
     // The squares in front of their king, seen from their side.
     let zone = if c == WHITE { ring | ring >> 8 } else { ring | ring << 8 };
     let (mut units, mut men) = (0, 0);

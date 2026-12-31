@@ -4,6 +4,7 @@
 
 use crate::attacks::*;
 use crate::position::Position;
+use crate::rel::RELW;
 use crate::types::*;
 
 const MAT: [(i32, i32); 6] = [(85, 115), (330, 320), (345, 345), (480, 570), (1000, 1040), (0, 0)];
@@ -85,7 +86,7 @@ pub fn evaluate(p: &Position) -> i32 {
         let their_pawn_att = pawn_set_attacks(c ^ 1, their_pawns);
         let k = p.king_sq(c);
         let ok = p.king_sq(c ^ 1);
-        let zone = tb.king[ok] | bit(ok);
+        let zone = tb.king(ok) | bit(ok);
         let safe = !own & !their_pawn_att;
         let (mut m, mut e) = (0, 0);
         let (mut units, mut attackers) = (0, 0);
@@ -172,7 +173,7 @@ pub fn evaluate(p: &Position) -> i32 {
         }
         // Pawn shield in front of a castled king.
         if (k ^ flip) >> 3 <= 1 {
-            let front = if c == WHITE { tb.king[k] << 8 | tb.king[k] } else { tb.king[k] >> 8 | tb.king[k] };
+            let front = if c == WHITE { tb.king(k) << 8 | tb.king(k) } else { tb.king(k) >> 8 | tb.king(k) };
             m += 12 * ((front & pawns).count_ones() as i32).min(3) - 24;
         }
         // Hanging pieces.
@@ -191,6 +192,9 @@ pub fn evaluate(p: &Position) -> i32 {
 /// may say as much (6,000 has been seen for queen against pawn): otherwise taking the last
 /// man would look like a loss.
 pub const KNOWN: i32 = 10_000;
+/// No evaluation is larger, if cheap looks are to be told from it (tt.rs). (The largest that a legal position can have is 17,474: nine
+/// queens and all other men against a bare king.)
+pub const MOST: i32 = 17_599;
 
 /// One side has a bare king and the other enough pieces to mate.
 /// Networks see such positions too rarely to learn the technique: push the king
@@ -219,5 +223,6 @@ pub fn lone_king(p: &Position) -> Option<i32> {
         let corner = if bishops & LIGHT != 0 { gap(k, 7).min(gap(k, 56)) } else { gap(k, 0).min(gap(k, 63)) };
         v += 60 * (7 - corner);
     }
+    let v = if RELW > 0 { v.min(MOST) } else { v };
     Some(if p.stm as usize == strong { v } else { -v })
 }

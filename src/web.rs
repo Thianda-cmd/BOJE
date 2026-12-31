@@ -22,11 +22,14 @@ use std::sync::Arc;
 struct Web {
     buf: Vec<u8>,
     s: Option<Box<Searcher>>,
+    /// The networks loaded so far, each with a number made from its bytes. They stay in memory until the page is closed (nnue.rs), and the
+    /// page hands its network over at every new game: with relations each time would cost 64 megabytes more.
+    nets: Vec<(u64, &'static crate::nnue::Net)>,
 }
 struct Cell(UnsafeCell<Web>);
 // WebAssembly without threads: nothing can run at the same time.
 unsafe impl Sync for Cell {}
-static WEB: Cell = Cell(UnsafeCell::new(Web { buf: Vec::new(), s: None }));
+static WEB: Cell = Cell(UnsafeCell::new(Web { buf: Vec::new(), s: None, nets: Vec::new() }));
 
 #[allow(clippy::mut_from_ref)]
 fn web() -> &'static mut Web {
@@ -34,7 +37,6 @@ fn web() -> &'static mut Web {
 }
 
 /// Make room for `len` bytes and return the address of the buffer.
-// Names for the outside world only in the browser: in the program for every PC they would be there four times.
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C" fn boje_buffer(len: usize) -> *mut u8 {
     let w = web();
@@ -60,8 +62,17 @@ pub extern "C" fn boje_call(len: usize) -> usize {
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C" fn boje_network(len: usize) -> usize {
     let s = searcher();
-    match crate::nnue::load_bytes(&web().buf[..len]) {
+    let Web { buf, nets, .. } = web();
+    let b = &buf[..len];
+    let step = |h: u64, x: &[u8]| (h ^ u64::from_le_bytes(x.try_into().unwrap())).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
+    let (words, rest) = (b.chunks_exact(8), b.chunks_exact(8).remainder());
+    let number = rest.iter().fold(words.fold(len as u64, step), |h, &x| step(h, &[x, 0, 0, 0, 0, 0, 0, 0]));
+    let known = nets.iter().find(|x| x.0 == number).map(|x| x.1);
+    match known.map_or_else(|| crate::nnue::load_bytes(b), Ok) {
         Ok(n) => {
+            if known.is_none() {
+                nets.push((number, n));
+            }
             s.set_net(n);
             s.force_hce = false;
             s.sh.tt.clear();

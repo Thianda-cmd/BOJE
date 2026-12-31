@@ -64,6 +64,37 @@ const fn make_castle_mask() -> [u8; 64] {
 }
 static CASTLE_MASK: [u8; 64] = make_castle_mask();
 
+/// For each piece the sets that it stands in, as bits: its kind (0 to 5) and its colour (6, 7), the order of the first 64 bytes of a `Position`. None for the empty square.
+#[cfg(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512cd", target_feature = "avx512dq", target_feature = "avx512vl"))]
+static SETS_OF: [u8; 16] = {
+    let mut t = [0; 16];
+    let mut p = 0;
+    while p < 16 {
+        if p & 7 <= KING {
+            t[p] = 1 << (p & 7) | 64 << (p >> 3);
+        }
+        p += 1;
+    }
+    t
+};
+/// And the keys that it is part of, in their order from `key` on, as `toggle` has them.
+#[cfg(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512cd", target_feature = "avx512dq", target_feature = "avx512vl"))]
+static KEYS_OF: [u8; 16] = {
+    let mut t = [0; 16];
+    let mut p = 0;
+    while p < 16 {
+        let pt = p & 7;
+        if pt == PAWN {
+            t[p] = 1 | 2;
+        } else if pt <= KING {
+            let minor = pt <= BISHOP || pt == KING;
+            t[p] = 1 | 4 << (p >> 3) | if minor { 16 } else { 0 } | if pt >= ROOK { 32 } else { 0 };
+        }
+        p += 1;
+    }
+    t
+};
+
 pub static SEE_VAL: [i32; 8] = [100, 320, 330, 500, 960, 0, 0, 0];
 
 pub const START_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
@@ -263,7 +294,7 @@ impl Position {
                 if sq >> 3 == want
                     && p.board[cap] == make_piece(us ^ 1, PAWN)
                     && p.board[sq] == NO_PIECE
-                    && t().pawn[us ^ 1][sq] & p.of(us, PAWN) != 0
+                    && t().pawn(us ^ 1, sq) & p.of(us, PAWN) != 0
                 {
                     p.ep = sq as u8;
                     p.key ^= ZOB.ep[sq & 7];
@@ -327,7 +358,7 @@ impl Position {
     pub fn attacked(&self, sq: usize, by: usize, occ: Bb) -> bool {
         let tb = t();
         let them = self.colors[by];
-        (tb.pawn[by ^ 1][sq] & self.types[PAWN] | tb.knight[sq] & self.types[KNIGHT] | tb.king[sq] & self.types[KING])
+        (tb.pawn(by ^ 1, sq) & self.types[PAWN] | tb.knight(sq) & self.types[KNIGHT] | tb.king(sq) & self.types[KING])
             & them
             != 0
             || bishop_hits(sq, occ, them & (self.types[BISHOP] | self.types[QUEEN])) != 0
@@ -338,10 +369,10 @@ impl Position {
     #[inline(always)]
     pub fn attackers_to(&self, sq: usize, occ: Bb) -> Bb {
         let tb = t();
-        tb.pawn[BLACK][sq] & self.of(WHITE, PAWN)
-            | tb.pawn[WHITE][sq] & self.of(BLACK, PAWN)
-            | tb.knight[sq] & self.types[KNIGHT]
-            | tb.king[sq] & self.types[KING]
+        tb.pawn(BLACK, sq) & self.of(WHITE, PAWN)
+            | tb.pawn(WHITE, sq) & self.of(BLACK, PAWN)
+            | tb.knight(sq) & self.types[KNIGHT]
+            | tb.king(sq) & self.types[KING]
             | bishop_attacks(sq, occ) & (self.types[BISHOP] | self.types[QUEEN])
             | rook_attacks(sq, occ) & (self.types[ROOK] | self.types[QUEEN])
     }
@@ -357,8 +388,8 @@ impl Position {
         let opp = self.colors[them];
         let bq = opp & (self.types[BISHOP] | self.types[QUEEN]);
         let rq = opp & (self.types[ROOK] | self.types[QUEEN]);
-        self.checkers = tb.pawn[us][k] & opp & self.types[PAWN]
-            | tb.knight[k] & opp & self.types[KNIGHT]
+        self.checkers = tb.pawn(us, k) & opp & self.types[PAWN]
+            | tb.knight(k) & opp & self.types[KNIGHT]
             | bishop_hits(k, occ, bq)
             | rook_hits(k, occ, rq);
         let mut snipers = bishop_hits(k, opp, bq) | rook_hits(k, opp, rq);
@@ -413,7 +444,7 @@ impl Position {
             if fl == flag::DOUBLE {
                 let e = to ^ 8;
                 // Only record the square if a capture is at least pseudo-legal.
-                if t().pawn[us][e] & self.of(them, PAWN) != 0 {
+                if t().pawn(us, e) & self.of(them, PAWN) != 0 {
                     self.ep = e as u8;
                     self.key ^= ZOB.ep[e & 7];
                 }
@@ -432,6 +463,103 @@ impl Position {
         self.refresh();
     }
 
+    /// The position after a move. `make` on a copy, or for all moves but castling, promotions and en passant the same in whole registers (own): a position is
+    /// three of them and eight bytes more. Each is read once, changed under masks and written once, and nothing has to be guessed about the
+    /// kind of man. Checks and pins for the side to move next come from the eight rays of its king: the nearest men, and those behind them.
+    #[inline(always)]
+    pub fn after(&self, mv: Move) -> Position {
+        #[cfg(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512cd", target_feature = "avx512dq", target_feature = "avx512vl"))]
+        if mv.flag() <= flag::DOUBLE || mv.flag() == flag::CAPTURE {
+            use core::arch::x86_64::*;
+            const _: () = assert!(std::mem::offset_of!(Position, types) == 0 && std::mem::offset_of!(Position, colors) == 48 && std::mem::offset_of!(Position, board) == 64 && std::mem::offset_of!(Position, key) == 128 && std::mem::offset_of!(Position, pinned) == 184);
+            // Whoever gives a position one field more is stopped here by the compiler: it has to be written below, and compared in `after_matches`.
+            let Position { types: _, colors: _, board: _, key: _, pawn_key: _, np_key: _, minor_key: _, major_key: _, checkers: _, pinned: _, stm: _, castling: _, ep: _, rule50: _, since_null: _, ply: _ } = *self;
+            // SAFETY: AVX-512 is there; Position is repr(C) with sets, board and keys (checkers and pinned men behind them) of 64 bytes each, see above;
+            // squares are below 64 and pieces below 16. Every field of `next` is written.
+            unsafe {
+                let mut next = std::mem::MaybeUninit::<Position>::uninit();
+                let to_next = next.as_mut_ptr();
+                let (from, to, us) = (mv.from(), mv.to(), self.stm as usize);
+                let (man, victim) = (*self.board.get_unchecked(from) as usize & 15, *self.board.get_unchecked(to) as usize & 15);
+
+                let mut side = ZOB.stm;
+                if self.ep != NO_SQ {
+                    side ^= ZOB.ep[(self.ep & 7) as usize];
+                }
+                let castling = self.castling & CASTLE_MASK[from] & CASTLE_MASK[to];
+                if castling != self.castling {
+                    side ^= ZOB.castle[self.castling as usize & 15] ^ ZOB.castle[castling as usize & 15];
+                }
+                let mut ep = NO_SQ;
+                if mv.flag() == flag::DOUBLE {
+                    let e = to ^ 8;
+                    // Only record the square if a capture is at least pseudo-legal.
+                    if t().pawn(us, e) & self.of(us ^ 1, PAWN) != 0 {
+                        ep = e as u8;
+                        side ^= ZOB.ep[e & 7];
+                    }
+                }
+
+                let sets = _mm512_loadu_si512(self as *const Position as *const _);
+                let sets = _mm512_mask_xor_epi64(sets, SETS_OF[man], sets, _mm512_set1_epi64((bit(from) | bit(to)) as i64));
+                let sets = _mm512_mask_xor_epi64(sets, SETS_OF[victim], sets, _mm512_set1_epi64(bit(to) as i64));
+                _mm512_storeu_si512(std::ptr::addr_of_mut!((*to_next).types) as *mut _, sets);
+                let board = _mm512_loadu_si512(self.board.as_ptr() as *const _);
+                let board = _mm512_mask_set1_epi8(board, bit(from), NO_PIECE as i8);
+                let board = _mm512_mask_set1_epi8(board, bit(to), man as i8);
+                _mm512_storeu_si512(std::ptr::addr_of_mut!((*to_next).board) as *mut _, board);
+
+                // Rays from the king of the side to move next, upwards in the lower half of the register: the nearest man is the lowest bit there and
+                // the highest one in the upper half.
+                let nearest = |x: __m512i| {
+                    let low = _mm512_and_si512(x, _mm512_sub_epi64(_mm512_setzero_si512(), x));
+                    _mm512_mask_srlv_epi64(low, 0xF0, _mm512_set1_epi64(i64::MIN), _mm512_lzcnt_epi64(x))
+                };
+                let card = card(self.king_sq(us ^ 1));
+                let occ = self.occ() & !bit(from) | bit(to);
+                let men = _mm512_and_si512(_mm512_set1_epi64(occ as i64), _mm512_load_si512(card.ray.as_ptr() as *const _));
+                let first = nearest(men);
+                let second = nearest(_mm512_xor_si512(men, first));
+                let mine = _mm512_permutexvar_epi64(_mm512_set1_epi64(6 + us as i64), sets);
+                let one = _mm512_permutexvar_epi64(_mm512_setr_epi64(3, 3, 2, 2, 3, 3, 2, 2), sets);
+                let queens = _mm512_permutexvar_epi64(_mm512_set1_epi64(QUEEN as i64), sets);
+                // My men who move along each ray: rooks or bishops, and queens.
+                let sliders = _mm512_and_si512(mine, _mm512_or_si512(one, queens));
+                let checks = _mm512_and_si512(first, sliders);
+                // The nearest man is not mine, and behind him stands such a man of mine.
+                let pins = _mm512_maskz_andnot_epi64(_mm512_test_epi64_mask(second, sliders), mine, first);
+                let x = _mm512_or_si512(_mm512_unpacklo_epi64(checks, pins), _mm512_unpackhi_epi64(checks, pins));
+                let x = _mm256_or_si256(_mm512_castsi512_si256(x), _mm512_extracti64x4_epi64::<1>(x));
+                let x = _mm_or_si128(_mm256_castsi256_si128(x), _mm256_extracti128_si256::<1>(x));
+                // Checks by a pawn or a knight.
+                let steps = _mm_set_epi64x(card.by[2] as i64, card.by[us] as i64);
+                let near = _mm_and_si128(steps, _mm_and_si128(_mm512_castsi512_si128(sets), _mm512_castsi512_si128(mine)));
+                let near = _mm_move_epi64(_mm_or_si128(near, _mm_unpackhi_epi64(near, near)));
+                let checkers_pinned = _mm_or_si128(x, near);
+
+                let z = ZOB.psq.get_unchecked(man);
+                let moved = z.get_unchecked(from) ^ z.get_unchecked(to);
+                let taken = *ZOB.psq.get_unchecked(victim).get_unchecked(to);
+                let keys = _mm512_loadu_si512(std::ptr::addr_of!((*(self as *const Position)).key) as *const _);
+                let keys = _mm512_mask_xor_epi64(keys, KEYS_OF[man], keys, _mm512_set1_epi64(moved as i64));
+                let keys = _mm512_mask_xor_epi64(keys, KEYS_OF[victim], keys, _mm512_set1_epi64(taken as i64));
+                let keys = _mm512_mask_xor_epi64(keys, 1, keys, _mm512_set1_epi64(side as i64));
+                _mm512_storeu_si512(std::ptr::addr_of_mut!((*to_next).key) as *mut _, _mm512_inserti64x2::<3>(keys, checkers_pinned));
+
+                (*to_next).stm = us as u8 ^ 1;
+                (*to_next).castling = castling;
+                (*to_next).ep = ep;
+                (*to_next).rule50 = if man & 7 == PAWN || victim != NO_PIECE as usize { 0 } else { self.rule50.saturating_add(1) };
+                (*to_next).since_null = self.since_null.saturating_add(1);
+                (*to_next).ply = self.ply + 1;
+                return next.assume_init();
+            }
+        }
+        let mut next = *self;
+        next.make(mv);
+        next
+    }
+
     /// Hash key after a move, exact except for castling, en passant, promotions
     /// and changed rights. Good enough to fetch the table entry early.
     #[inline(always)]
@@ -443,6 +571,12 @@ impl Position {
         let gone = if c == NO_PIECE as usize { 0 } else { ZOB.psq[c][t] };
         let ep = if self.ep == NO_SQ { 0 } else { ZOB.ep[(self.ep & 7) as usize] };
         self.key ^ ZOB.stm ^ ZOB.psq[p][f] ^ ZOB.psq[p][t] ^ gone ^ ep
+    }
+
+    /// The key after a pass, see `make_null`.
+    #[inline(always)]
+    pub fn key_after_null(&self) -> u64 {
+        self.key ^ ZOB.stm ^ if self.ep != NO_SQ { ZOB.ep[(self.ep & 7) as usize] } else { 0 }
     }
 
     pub fn make_null(&mut self) {
@@ -524,7 +658,7 @@ impl Position {
             allowed |= !occ;
         }
 
-        let mut kt = tb.king[k] & allowed;
+        let mut kt = tb.king(k) & allowed;
         let no_king = occ ^ bit(k);
         while kt != 0 {
             let to = pop(&mut kt);
@@ -587,7 +721,7 @@ impl Position {
             }
             if self.ep != NO_SQ {
                 let ep = self.ep as usize;
-                let mut b = tb.pawn[them][ep] & pawns;
+                let mut b = tb.pawn(them, ep) & pawns;
                 while b != 0 {
                     let from = pop(&mut b);
                     if self.ep_legal(from) {
@@ -620,7 +754,7 @@ impl Position {
         let mut b = own & self.types[KNIGHT] & !pinned;
         while b != 0 {
             let from = pop(&mut b);
-            self.emit(l, from, tb.knight[from] & targets, opp);
+            self.emit(l, from, tb.knight(from) & targets, opp);
         }
         let mut b = own & (self.types[BISHOP] | self.types[QUEEN]);
         while b != 0 {
@@ -660,7 +794,7 @@ impl Position {
         let own = self.colors[us];
         let occ = self.occ();
         let k = self.king_sq(us);
-        each(flag::QUIET, Origin::Square(k), tb.king[k] & !occ & !threats);
+        each(flag::QUIET, Origin::Square(k), tb.king(k) & !occ & !threats);
         let c = self.checkers;
         if c & c.wrapping_sub(1) != 0 {
             return; // double check
@@ -691,7 +825,7 @@ impl Position {
         let mut b = own & self.types[KNIGHT] & !pinned;
         while b != 0 {
             let from = pop(&mut b);
-            each(flag::QUIET, Origin::Square(from), tb.knight[from] & targets);
+            each(flag::QUIET, Origin::Square(from), tb.knight(from) & targets);
         }
         macro_rules! sliders {
             ($pt:expr, $attacks:ident) => {
@@ -722,6 +856,67 @@ impl Position {
         }
     }
 
+    /// The captures as sets of targets, in the order of `generate`: `each` gets the origin and the set, also an empty one. False, and nothing
+    /// is listed, where a pawn could promote or take en passant: `generate` does that. `threats` as in `quiet_targets`.
+    #[inline(always)]
+    pub fn capture_targets(&self, threats: Bb, mut each: impl FnMut(Origin, Bb)) -> bool {
+        let tb = t();
+        let us = self.stm as usize;
+        let (own, opp) = (self.colors[us], self.colors[us ^ 1]);
+        let pawns = own & self.types[PAWN];
+        if pawns & (if us == WHITE { RANK_8 >> 8 } else { RANK_1 << 8 }) != 0 || self.ep != NO_SQ {
+            return false;
+        }
+        let occ = own | opp;
+        let k = self.king_sq(us);
+        each(Origin::Square(k), tb.king(k) & opp & !threats);
+        let c = self.checkers;
+        if c & c.wrapping_sub(1) != 0 {
+            return true; // double check
+        }
+        // In check only the checker can be taken.
+        let targets = if c != 0 { c } else { opp };
+        let pinned = self.pinned;
+
+        // Pawns, by the way that they go. A pinned one can take only along the line of the pin.
+        let (steps, mut free) = ([[7, 9], [-9, -7]][us], [pawns & !FILE_A, pawns & !FILE_H]);
+        let mut b = pawns & pinned;
+        while b != 0 {
+            let from = pop(&mut b);
+            for (free, step) in free.iter_mut().zip(steps) {
+                // (Off the board only for pawns that are not in this set.)
+                if !has(tb.line[k][from], (from as i32 + step as i32) as usize & 63) {
+                    *free &= !bit(from);
+                }
+            }
+        }
+        let sets = if us == WHITE { [free[0] << 7, free[1] << 9] } else { [free[0] >> 9, free[1] >> 7] };
+        each(Origin::Back(-steps[0]), sets[0] & targets);
+        each(Origin::Back(-steps[1]), sets[1] & targets);
+
+        let mut b = own & self.types[KNIGHT] & !pinned;
+        while b != 0 {
+            let from = pop(&mut b);
+            each(Origin::Square(from), tb.knight(from) & targets);
+        }
+        macro_rules! sliders {
+            ($pt:expr, $attacks:ident) => {
+                let mut b = own & (self.types[$pt] | self.types[QUEEN]);
+                while b != 0 {
+                    let from = pop(&mut b);
+                    let mut a = $attacks(from, occ) & targets;
+                    if has(pinned, from) {
+                        a &= tb.line[k][from];
+                    }
+                    each(Origin::Square(from), a);
+                }
+            };
+        }
+        sliders!(BISHOP, bishop_attacks);
+        sliders!(ROOK, rook_attacks);
+        true
+    }
+
     pub fn legal_moves(&self) -> MoveList {
         let mut l = MoveList::new();
         self.generate::<true, true>(&mut l);
@@ -748,7 +943,7 @@ impl Position {
             flag::CASTLE_K => return pt == KING && from == us * 56 + 4 && to == from + 2 && self.castle_ok(true),
             flag::CASTLE_Q => return pt == KING && from == us * 56 + 4 && to + 2 == from && self.castle_ok(false),
             flag::EP => {
-                return pt == PAWN && self.ep as usize == to && has(tb.pawn[us][from], to) && self.ep_legal(from)
+                return pt == PAWN && self.ep as usize == to && has(tb.pawn(us, from), to) && self.ep_legal(from)
             }
             6 | 7 => return false,
             _ => {}
@@ -768,7 +963,7 @@ impl Position {
             }
             let up: isize = if us == WHITE { 8 } else { -8 };
             if mv.is_capture() {
-                if !has(tb.pawn[us][from], to) {
+                if !has(tb.pawn(us, from), to) {
                     return false;
                 }
             } else if fl == flag::DOUBLE {
@@ -817,6 +1012,30 @@ impl Position {
     /// sees the target only once the origin is empty attacks the origin now.)
     #[inline(always)]
     pub fn see_ge_at(&self, mv: Move, threshold: i32, ni: &NodeInfo) -> bool {
+        #[cfg(all(target_feature = "avx512f", target_feature = "avx512cd", target_feature = "avx512vl"))]
+        if mv.flag() != flag::EP && !mv.is_castle() {
+            let (from, to) = (mv.from(), mv.to());
+            let mut next = (self.board[from] & 7) as usize;
+            let mut bal = SEE_VAL[(self.board[to] & 7) as usize] - threshold;
+            if mv.is_promo() {
+                next = mv.promo_type();
+                bal += SEE_VAL[next] - SEE_VAL[PAWN];
+            }
+            if bal < 0 {
+                return false;
+            }
+            bal -= SEE_VAL[next];
+            if bal >= 0 || !has(ni.threats, from) && !has(ni.threats, to) {
+                return true;
+            }
+            // So much is short if my man is lost. If a cheaper one can take him, the enemy need not fear for that one. (A piece or a
+            // rook that cheap may be pinned or a pawn: the sets hold all that are at most so much worth. Own.)
+            let short = -bal;
+            if has(ni.by_pawn, to) && short > SEE_VAL[PAWN] || has(ni.by_minor, to) && short > SEE_VAL[BISHOP] || has(ni.by_rook, to) && short > SEE_VAL[ROOK] {
+                return false;
+            }
+            return self.exchange(from, to, bal);
+        }
         if has(ni.threats, mv.from()) || has(ni.threats, mv.to()) || mv.flag() == flag::EP {
             return self.see_ge(mv, threshold);
         }
@@ -826,6 +1045,67 @@ impl Position {
             won += SEE_VAL[mv.promo_type()] - SEE_VAL[PAWN];
         }
         won >= threshold
+    }
+
+    /// `see_ge` from the first answer of the enemy on: `bal` is what is won if my man on `to` is lost, less than 0. Who attacks the square
+    /// is found on its eight rays at once, the cheapest man of a side by one comparison with all kinds (own); the order of the exchange is the same.
+    #[cfg(all(target_feature = "avx512f", target_feature = "avx512cd", target_feature = "avx512vl"))]
+    #[inline(never)]
+    fn exchange(&self, from: usize, to: usize, mut bal: i32) -> bool {
+        use core::arch::x86_64::*;
+        // SAFETY: AVX-512 is there; `types` and `colors` are the first 64 bytes of a position (repr(C), see `after`).
+        unsafe {
+            let card = card(to);
+            // The nearest man in each direction, opposite ones in one number: file, rank, both diagonals.
+            let nearest = |occ: Bb| {
+                let occ = _mm256_set1_epi64x(occ as i64);
+                let up = _mm256_and_si256(occ, _mm256_load_si256(card.ray.as_ptr() as *const _));
+                let down = _mm256_and_si256(occ, _mm256_load_si256(card.ray.as_ptr().add(4) as *const _));
+                let up = _mm256_and_si256(up, _mm256_sub_epi64(_mm256_setzero_si256(), up));
+                _mm256_or_si256(up, _mm256_srlv_epi64(_mm256_set1_epi64x(i64::MIN), _mm256_lzcnt_epi64(down)))
+            };
+            let any = |x: __m256i| {
+                let x = _mm_or_si128(_mm256_castsi256_si128(x), _mm256_extracti128_si256::<1>(x));
+                _mm_cvtsi128_si64(_mm_or_si128(x, _mm_unpackhi_epi64(x, x))) as Bb
+            };
+            let sets = _mm512_loadu_si512(self as *const Position as *const _);
+            let a = _mm512_permutexvar_epi64(_mm512_setr_epi64(3, 3, 2, 2, 0, 0, 1, 5), sets);
+            let b = _mm512_permutexvar_epi64(_mm512_setr_epi64(4, 4, 4, 4, 6, 7, 1, 5), sets);
+            // Who takes along these lines: rooks and queens twice, bishops and queens twice.
+            let along = _mm512_castsi512_si256(_mm512_or_si512(a, b));
+            // White's pawns, Black's pawns, knights, kings: the order of `Card::by`.
+            let near = _mm512_extracti64x4_epi64::<1>(_mm512_and_si512(a, b));
+            let mut occ = (self.occ() ^ bit(from)) | bit(to);
+            let first = _mm256_and_si256(nearest(occ), along);
+            let mut att = any(_mm256_or_si256(first, _mm256_and_si256(near, _mm256_load_si256(card.by.as_ptr() as *const _)))) & occ;
+            let us = self.stm as usize;
+            let mut side = us ^ 1;
+            loop {
+                let mine = att & self.colors[side];
+                if mine == 0 {
+                    break;
+                }
+                // (Bit 5 is there for the compiler: there always is a man.)
+                let pt = (_mm512_test_epi64_mask(sets, _mm512_set1_epi64(mine as i64)) | 1 << KING).trailing_zeros() as usize;
+                side ^= 1;
+                bal = -bal - 1 - SEE_VAL[pt];
+                if bal >= 0 {
+                    // A king may not capture into a remaining attack.
+                    if pt == KING && att & self.colors[side] != 0 {
+                        side ^= 1;
+                    }
+                    break;
+                }
+                let b = mine & self.types[pt];
+                occ ^= b & b.wrapping_neg();
+                // Behind a knight nobody waits.
+                if pt != KNIGHT {
+                    att |= any(_mm256_and_si256(nearest(occ), along));
+                }
+                att &= occ;
+            }
+            side != us
+        }
     }
 
     /// Does the exchange started by `mv` win at least `threshold`?
@@ -906,7 +1186,7 @@ impl Position {
         let mut by_minor = by_pawn;
         let mut b = opp & self.types[KNIGHT];
         while b != 0 {
-            by_minor |= tb.knight[pop(&mut b)];
+            by_minor |= tb.knight(pop(&mut b));
         }
         let mut b = opp & self.types[BISHOP];
         while b != 0 {
@@ -917,7 +1197,7 @@ impl Position {
         while b != 0 {
             by_rook |= rook_attacks(pop(&mut b), occ_x);
         }
-        let mut threats = by_rook | tb.king[self.king_sq(them)];
+        let mut threats = by_rook | tb.king(self.king_sq(them));
         let mut b = opp & self.types[QUEEN];
         while b != 0 {
             let s = pop(&mut b);
@@ -955,7 +1235,7 @@ impl Position {
             by_pawn,
             by_minor,
             by_rook,
-            chk: [tb.pawn[them][ok], tb.knight[ok], bc, rc, bc | rc, 0],
+            chk: [tb.pawn(them, ok), tb.knight(ok), bc, rc, bc | rc, 0],
             disc,
             opp_king: ok,
         }
@@ -975,7 +1255,7 @@ impl Position {
             by_pawn,
             by_minor,
             by_rook,
-            chk: [tb.pawn[them][ok], tb.knight[ok], bc, rc, bc | rc, 0],
+            chk: [tb.pawn(them, ok), tb.knight(ok), bc, rc, bc | rc, 0],
             disc: a.discover & self.colors[us],
             opp_king: ok,
         }
@@ -995,7 +1275,7 @@ impl Position {
             let free = !has(ni.threats, s);
             if free || pt >= ROOK {
                 let d = bishop_attacks(s, occ);
-                hit[KNIGHT] |= t().knight[s];
+                hit[KNIGHT] |= t().knight(s);
                 hit[BISHOP] |= d;
                 if free || pt == QUEEN {
                     let r = rook_attacks(s, occ);
@@ -1146,8 +1426,20 @@ impl Position {
     pub fn can_repeat(&self, keys: &[u64], ply: usize, own: bool) -> bool {
         let n = keys.len();
         let lim = (self.rule50.min(self.since_null) as usize).min(n - 1).min(ply.saturating_sub(1));
+        if lim < 3 {
+            return false;
+        }
+        // What the opponent's moves since the earlier position have changed, as a difference of keys. One move of my own man can
+        // only bring that position back if this is nothing (publicly known, Stockfish asks it too). The keys of the line
+        // lie side by side in memory; the table is nearly never read any more, and it was too far away to be read for nothing.
+        let mut theirs = self.key ^ keys[n - 2] ^ ZOB.stm;
         let mut i = 3;
         while i <= lim {
+            theirs ^= keys[n - i] ^ keys[n - 1 - i] ^ ZOB.stm;
+            if own && theirs != 0 {
+                i += 2;
+                continue;
+            }
             if let Some((a, b)) = unsafe { &*REVERSIBLE }.find(self.key ^ keys[n - 1 - i]) {
                 if t().between[a][b] & self.occ() == 0 {
                     let man = if self.board[a] != NO_PIECE { self.board[a] } else { self.board[b] };
@@ -1230,13 +1522,122 @@ pub fn decode(r: &[u8]) -> Position {
     }
     p.key ^= ZOB.castle[p.castling as usize];
     p.rule50 = r[30];
+    // Without a king `refresh` would read behind the tables of attacks, now or after a move that takes him.
+    assert!(p.of(WHITE, KING).count_ones() == 1 && p.of(BLACK, KING).count_ones() == 1, "a training record without a king: the file is damaged");
+    // What `from_fen` refuses as well, because the evaluation and the move lists rely on it (one record in five with a wrong bit is such a board).
+    let men = |c: usize| p.colors[c].count_ones() <= 16 && p.of(c, PAWN).count_ones() <= 8;
+    assert!(men(WHITE) && men(BLACK) && p.types[PAWN] & 0xff00_0000_0000_00ff == 0, "a training record with too many men or a pawn on the first or last rank: the file is damaged");
     p.refresh();
+    let us = p.stm as usize;
+    assert!(!p.attacked(p.king_sq(us ^ 1), us, p.occ()), "a training record in which a king can be taken: the file is damaged");
     p
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `after` and `make` give the same position in every field: all legal moves of random games.
+    #[test]
+    fn after_matches() {
+        crate::init();
+        let mut rng = Rng(25);
+        let (mut made, mut checks, mut pins, mut steps, mut rights) = (0, 0, 0, 0, 0);
+        for f in crate::bench::FENS {
+            for _ in 0..100 {
+                let mut p = Position::from_fen(f).unwrap();
+                for _ in 0..80 {
+                    let l = p.legal_moves();
+                    if l.n == 0 {
+                        break;
+                    }
+                    for &m in l.as_slice() {
+                        let (mut a, b) = (p, p.after(m));
+                        a.make(m);
+                        assert_eq!((a.types, a.colors, a.board), (b.types, b.colors, b.board), "{} {}", p.fen(), m.uci());
+                        assert_eq!((a.key, a.pawn_key, a.np_key, a.minor_key, a.major_key), (b.key, b.pawn_key, b.np_key, b.minor_key, b.major_key), "{} {}", p.fen(), m.uci());
+                        assert_eq!((a.checkers, a.pinned), (b.checkers, b.pinned), "{} {}", p.fen(), m.uci());
+                        assert_eq!((a.stm, a.castling, a.ep, a.rule50, a.since_null, a.ply), (b.stm, b.castling, b.ep, b.rule50, b.since_null, b.ply), "{} {}", p.fen(), m.uci());
+                        made += 1;
+                        checks += (b.checkers != 0) as usize;
+                        pins += (b.pinned != 0) as usize;
+                        steps += (b.ep != NO_SQ) as usize;
+                        rights += (b.castling != p.castling) as usize;
+                    }
+                    p.make(l.as_slice()[rng.below(l.n)]);
+                }
+            }
+        }
+        assert!(made > 2_000_000 && checks > 10_000 && pins > 10_000 && steps > 1000 && rights > 1000, "{made} {checks} {pins} {steps} {rights}");
+    }
+
+    /// With the attacks of the position known, the exchange count has the same results as the plain one: all legal moves of random games, many limits.
+    #[test]
+    fn exchange_matches() {
+        crate::init();
+        let mut rng = Rng(24);
+        let (mut asked, mut yes) = (0usize, 0usize);
+        for f in crate::bench::FENS {
+            for _ in 0..40 {
+                let mut p = Position::from_fen(f).unwrap();
+                for _ in 0..80 {
+                    let l = p.legal_moves();
+                    if l.n == 0 {
+                        break;
+                    }
+                    let ni = p.node_info();
+                    for &m in l.as_slice() {
+                        for limit in [0, 1, -(rng.below(1200) as i32), rng.below(700) as i32, -18 * (rng.below(9) as i32).pow(2), 100 - 10 * rng.below(20) as i32] {
+                            let plain = p.see_ge(m, limit);
+                            assert_eq!(p.see_ge_at(m, limit, &ni), plain, "{} {} {limit}", p.fen(), m.uci());
+                            asked += 1;
+                            yes += plain as usize;
+                        }
+                    }
+                    p.make(l.as_slice()[rng.below(l.n)]);
+                }
+            }
+        }
+        assert!(asked > 5_000_000 && yes > asked / 4 && yes < asked / 4 * 3, "{asked} {yes}");
+    }
+
+    /// The question about the opponent's moves changes no answer: against the plain look into the table at every distance.
+    #[test]
+    fn repeats_match() {
+        crate::init();
+        let mut rng = Rng(23);
+        let (mut asked, mut yes) = (0, 0);
+        for f in crate::bench::FENS {
+            for _ in 0..60 {
+                let mut p = Position::from_fen(f).unwrap();
+                let (mut keys, mut line) = (vec![p.key], vec![]);
+                for _ in 0..80 {
+                    let l = p.legal_moves();
+                    if l.n == 0 {
+                        break;
+                    }
+                    // Every second time the last move of the same side is taken back if that is possible.
+                    let back = line.len().checked_sub(2).map(|i: usize| line[i]).map(|m: Move| Move::new(m.to(), m.from(), flag::QUIET));
+                    let m = back.filter(|m| rng.below(2) == 0 && l.as_slice().contains(m)).unwrap_or(l.as_slice()[rng.below(l.n)]);
+                    p.make(m);
+                    line.push(m);
+                    keys.push(p.key);
+                    let (n, ply) = (keys.len(), rng.below(keys.len() + 2));
+                    let lim = (p.rule50.min(p.since_null) as usize).min(n - 1).min(ply.saturating_sub(1));
+                    let plain = (3..=lim).step_by(2).any(|i| {
+                        unsafe { &*REVERSIBLE }.find(p.key ^ keys[n - 1 - i]).is_some_and(|(a, b)| {
+                            let man = if p.board[a] != NO_PIECE { p.board[a] } else { p.board[b] };
+                            t().between[a][b] & p.occ() == 0 && man >> 3 == p.stm
+                        })
+                    });
+                    assert_eq!(p.can_repeat(&keys, ply, true), plain, "{} ply {ply}", p.fen());
+                    asked += 1;
+                    yes += plain as usize;
+                }
+            }
+        }
+        assert!(asked > 50_000 && yes > 5_000 && yes < asked / 2, "{asked} {yes}");
+    }
 
     #[test]
     fn reversible_moves_are_found_and_nothing_else() {

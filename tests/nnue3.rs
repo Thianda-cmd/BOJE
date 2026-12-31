@@ -1,11 +1,12 @@
 //! Networks of format 3: the SIMD evaluation and its portable twin against a
-//! plain implementation written from docs/FORMATS.md, on random networks and
-//! random games. The network that comes with BOJE has this format; in builds for
-//! format 2 there is nothing to test here.
+//! plain implementation written from docs/FORMATS.md and docs/RELATIONS.md, on random
+//! networks and random games. The network that comes with BOJE has this format; in
+//! builds for format 2 there is nothing to test here.
 
 use boje_core::facts;
 use boje_core::nnue::{self, NnState, FACTS, KEEP, KING_BUCKETS, L1, L2, L3, OUT_BUCKETS, SW};
 use boje_core::position::Position;
+use boje_core::rel::{CONTACT, PAIRS, PPAIR, RELW};
 use boje_core::types::*;
 
 const N: usize = 2 * L1;
@@ -19,6 +20,9 @@ struct Plain {
     /// Per bucket: w2 [L2][N], and s2, b2, of a third layer w3 [L3][2 * L2], b3 and its weights in the output, w4 for clamp, w4 for squares, b4.
     w2: Vec<Vec<i8>>,
     f: Vec<Vec<f32>>,
+    /// Families of relations, each with its first row; [rows][L1]
+    families: Vec<(u32, usize)>,
+    rel: Vec<i8>,
 }
 
 /// The groups of facts in the order of the file, and their numbers of rows.
@@ -35,8 +39,9 @@ const GROUPS: [(u32, usize); 9] = [
 ];
 
 /// `given`: the facts that the file has rows for. The others count nothing. `most`: the
-/// largest weight of a row; up to 63 the program adds them in a faster way.
-fn random_net(rng: &mut Rng, given: u32, most: i32) -> (Plain, Vec<u8>) {
+/// largest weight of a row; up to 63 the program adds them in a faster way. `relations`:
+/// families with their numbers of rows, seen by the last RELW neurons.
+fn random_net(rng: &mut Rng, given: u32, most: i32, relations: &[(u32, usize)]) -> (Plain, Vec<u8>) {
     let mut r = |lim: i32| rng.below(2 * lim as usize + 1) as i32 - lim;
     let w: Vec<i8> = (0..KING_BUCKETS * 768 * L1).map(|_| r(60) as i8).collect();
     let b: Vec<i16> = (0..L1).map(|_| r(200) as i16).collect();
@@ -86,7 +91,21 @@ fn random_net(rng: &mut Rng, given: u32, most: i32) -> (Plain, Vec<u8>) {
         out.extend(a.iter().map(|&x| x as u8));
         x.iter().for_each(|x| out.extend_from_slice(&x.to_le_bytes()));
     }
-    (Plain { w, b, sw, map, w2, f }, out)
+    let (mut families, mut rows) = (Vec::new(), 0);
+    if !relations.is_empty() {
+        out.extend_from_slice(b"BOJEREL1");
+        for x in [L1, relations.len()].into_iter().map(|x| x as u32).chain(relations.iter().flat_map(|&(bit, n)| [bit, n as u32])) {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        for &(bit, n) in relations {
+            families.push((bit, rows));
+            rows += n;
+        }
+    }
+    // One row in five has large weights.
+    let rel: Vec<i8> = (0..rows * L1).map(|i| if i % L1 < L1 - RELW { 0 } else { r(if i / L1 % 5 == 0 { 63 } else { 6 }) as i8 }).collect();
+    out.extend(rel.iter().map(|&x| x as u8));
+    (Plain { w, b, sw, map, w2, f, families, rel }, out)
 }
 
 /// Would a man of this kind and colour on `from` attack `to`? Walks the board.
@@ -285,6 +304,61 @@ fn plain_facts(p: &Position, persp: usize, turn: usize) -> Vec<usize> {
     rows
 }
 
+/// Would a man of this kind on `from` attack `to` on an empty board? Pawns move up, kind 6 is a pawn that moves down.
+fn reaches(kind: usize, from: usize, to: usize) -> bool {
+    let (df, dr) = (to as i32 % 8 - from as i32 % 8, to as i32 / 8 - from as i32 / 8);
+    match kind {
+        _ if from == to => false,
+        PAWN | 6 => df.abs() == 1 && dr == if kind == PAWN { 1 } else { -1 },
+        KNIGHT => df.abs() * dr.abs() == 2,
+        KING => df.abs().max(dr.abs()) == 1,
+        _ => (df == 0 || dr == 0) && kind != BISHOP || df.abs() == dr.abs() && kind != ROOK,
+    }
+}
+
+/// Rows of the relations in one view, square by square from their definitions in docs/RELATIONS.md.
+fn plain_relations(families: &[(u32, usize)], p: &Position, persp: usize, turn: usize) -> Vec<usize> {
+    let mut rows = Vec::new();
+    let side = |c: usize| (c != persp) as usize;
+    for &(family, first) in families {
+        if family == PAIRS {
+            // How many (kind, from, to) come before this one.
+            static NUMBER: std::sync::LazyLock<Vec<usize>> = std::sync::LazyLock::new(|| {
+                let mut n = 0;
+                let one = |i: usize| {
+                    let there = reaches(i / 4096, i / 64 % 64, i % 64) as usize;
+                    n += there;
+                    n - there
+                };
+                (0..7 * 4096).map(one).collect()
+            });
+            for (from, to) in (0..4096).map(|i| (i / 64, i % 64)) {
+                let (Some((c, kind)), Some((d, target))) = (man(p, from), man(p, to)) else { continue };
+                if target != KING && attacks(p, kind, c, from, to) {
+                    let looker = if kind == PAWN && c != persp { 6 } else { kind };
+                    rows.push(first + ((side(c) * 2 + side(d)) * 5 + target) * 3864 + NUMBER[(looker * 64 + (from ^ turn)) * 64 + (to ^ turn)]);
+                }
+            }
+        } else if family == CONTACT {
+            for (to, by, kind) in (0..64 * 12).map(|i| (i / 12, i / 6 % 2, i % 6)) {
+                let Some((c, k)) = man(p, to) else { continue };
+                if (0..64).any(|from| man(p, from) == Some((by, kind)) && attacks(p, kind, by, from, to)) {
+                    rows.push(first + ((side(c) * 6 + k) * 64 + (to ^ turn)) * 12 + side(by) * 6 + kind);
+                }
+            }
+        } else {
+            let pawns: Vec<(usize, usize)> = (0..64).filter_map(|s| man(p, s).filter(|m| m.1 == PAWN).map(|m| (s ^ turn, side(m.0)))).collect();
+            for (&(a, c), &(b, d)) in pawns.iter().flat_map(|x| pawns.iter().map(move |y| (x, y))) {
+                let next = b % 8 == a % 8 + 1;
+                if next || b % 8 == a % 8 && b > a {
+                    rows.push(first + (c * 48 + a - 8) * 24 + next as usize * 12 + d * 6 + b / 8 - 1);
+                }
+            }
+        }
+    }
+    rows
+}
+
 fn plain_eval(n: &Plain, p: &Position) -> i32 {
     let mut act = Vec::new();
     for persp in [p.stm as usize, p.stm as usize ^ 1] {
@@ -322,6 +396,9 @@ fn plain_eval(n: &Plain, p: &Position) -> i32 {
                 }
             }
         }
+        for r in plain_relations(&n.families, p, persp, mirror ^ (persp * 56)) {
+            acc.iter_mut().zip(&n.rel[r * L1..]).for_each(|(a, &x)| *a += x as i32);
+        }
         for x in acc {
             let v = x.clamp(0, 255);
             act.push((v * v + 128) >> 8);
@@ -351,14 +428,14 @@ fn plain_eval(n: &Plain, p: &Position) -> i32 {
         x[16 + i] = (y * y).min(1.0);
     }
     if L3 > 0 {
-        // Four partial sums; then the third layer's numbers go into the output first, as in the trainer.
+        // In whole numbers (docs/FORMATS.md): inputs in steps of 1 / 4096, the weights of a neuron in steps of a 16383rd of its largest one. The
+        // third layer's numbers go into the output first, as in the trainer.
         let (w, rest) = third.split_at(L3 * 32);
         for r in 0..L3 {
-            let mut s = [0f32; 4];
-            for j in 0..32 {
-                s[j % 4] += x[j] * w[32 * r + j];
-            }
-            t[r % 16] += (rest[r] + ((s[0] + s[1]) + (s[2] + s[3]))).max(0.0).min(1.0) * rest[L3 + r];
+            let w = &w[32 * r..][..32];
+            let step = w.iter().fold(0f64, |m, &x| m.max(x.abs() as f64)) / 16383.0;
+            let sum: i64 = (0..32).filter(|_| step > 0.0).map(|j| (x[j] as f64 * 4096.0).round_ties_even() as i64 * (w[j] as f64 / step).round() as i64).sum();
+            t[r % 16] += (rest[r] + sum as f32 * (step / 4096.0) as f32).max(0.0).min(1.0) * rest[L3 + r];
         }
     }
     for i in 0..2 * L2 {
@@ -378,22 +455,29 @@ fn simd_and_portable_match_plain() {
     }
     boje_core::attacks::init();
     if FACTS == 0 {
-        return compare(0, 60, 80);
+        return compare(0, 60, 80, &[]);
     }
     // A program with facts also plays networks that lack some of them, or all.
     // Finding the facts square by square is slow, so there are fewer games.
-    compare(FACTS, 20, 80);
-    compare(FACTS, 20, 63);
+    compare(FACTS, 20, 80, &[]);
+    compare(FACTS, 20, 63, &[]);
     // One more, and two of them do not fit into a byte any more.
-    compare(FACTS, 20, 64);
-    compare(0, 10, 80);
-    compare(FACTS & (facts::PAWNS | facts::CHECKS | facts::PUSH | facts::FORM), 10, 63);
+    compare(FACTS, 20, 64, &[]);
+    compare(0, 10, 80, &[]);
+    compare(FACTS & (facts::PAWNS | facts::CHECKS | facts::PUSH | facts::FORM), 10, 63, &[]);
+    if RELW > 0 {
+        let (pairs, contacts, pawns) = ((PAIRS, 20 * 3864), (CONTACT, 9216), (PPAIR, 2304));
+        compare(FACTS, 15, 63, &[pairs, pawns]);
+        compare(FACTS, 15, 80, &[contacts, pawns]);
+        compare(FACTS, 10, 63, &[pawns]);
+        compare(FACTS, 10, 63, &[contacts]);
+    }
 }
 
-fn compare(given: u32, games: usize, most: i32) {
+fn compare(given: u32, games: usize, most: i32, relations: &[(u32, usize)]) {
     let mut rng = Rng(11);
-    let (plain, file) = random_net(&mut rng, given, most);
-    nnue::set_default(nnue::load_bytes(&file).unwrap());
+    let (plain, file) = random_net(&mut rng, given, most, relations);
+    nnue::set_default(nnue::load_whole(&file).unwrap());
     let mut nn = NnState::new();
     let (mut checked, mut spread) = (0, std::collections::BTreeSet::new());
     for game in 0..games {

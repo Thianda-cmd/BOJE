@@ -94,7 +94,7 @@ params! {
     // Part of the margin that does not grow with the depth, and more of it at nodes that are not
     // expected to cut
     rfp_base = 0, 0, 200;
-    rfp_all = 0, 0, 300;
+    rfp_all = 0, -200, 300;
     rfp_corr = 29, 0, 128;
     // Razoring
     razor_base = 339, 100, 800;
@@ -172,6 +172,9 @@ params! {
     qs_moves = 4, 1, 9;
     // Aspiration
     asp_delta = 21, 5, 50;
+    // Rounds of thinking: from depth `leap_from` on each one goes `leap` plies deeper than the last (own, see `think`)
+    leap = 1, 1, 8;
+    leap_from = 6, 1, 120;
     // History bonuses
     hb_mul = 162, 60, 400;
     hb_max = 2241, 600, 4000;
@@ -213,6 +216,11 @@ params! {
     // A node that fails low below a node of the principal variation is stored as part of
     // it, if its depth is at least 17 - ttpv_up
     ttpv_up = 0, 0, 16;
+    // With relations a cheap look comes first (without them). It is enough if its value lies further than this outside the window:
+    // in the capture search, in nodes of depth 1 to 3, in deeper ones.
+    look_qs = 250, 0, 3000;
+    look_low = 250, 0, 3000;
+    look_deep = 200, 0, 3000;
     // `improving` also when the evaluation is 400 - imp_beta above beta
     imp_beta = 0, 0, 500;
     // A hash move from a search 17 - iir_gap plies shallower counts as none for the
@@ -306,6 +314,123 @@ params! {
     fut_floor = 0, 0, 1;
     // A hash entry whose move is illegal belongs to another position: do not take its evaluation and depth either.
     tt_ill = 0, 0, 1;
+    // --- Numbers that once stood in the code itself, and small ideas. With the values given here none of them changes the search. In
+    // brackets where an idea comes from: own = thought of here; memory = the AI that wrote this knew it, mostly from engines of
+    // Stockfish's school; public = read, with its source.
+    // The evaluation fades with the fifty-move counter: (r50_len - counter) / r50_len
+    r50_len = 220, 110, 800;
+    // A result at or above beta is drawn back towards beta: weight of beta, 64 = as much as one ply (main search), as much as the result (capture search)
+    hi_beta = 64, 0, 256;
+    qs_beta = 64, 0, 256;
+    // Taken off every bonus and malus of the move statistics
+    bonus_off = 60, -300, 500;
+    // More than so many cuts below: reduce more
+    cutoff_n = 2, 0, 6;
+    // Share of a bonus that the statistics of the move four plies back get, and those of the opponent's last move by square, in 1/64
+    c4_learn = 32, 0, 128;
+    prev_half = 32, 0, 128;
+    // The correction tables learn difference x depth / cor_rate
+    cor_rate = 8, 2, 40;
+    // Deepest reduced depth for pruning by statistics (quiet moves) and by futility (captures)
+    hp_depth = 5, 0, 14;
+    cfp_depth = 6, 0, 16;
+    // Is it the only good move? The hash result may be so many plies shallower; the test is searched with this share of the depth, in 1/64; more margin a ply at nodes that once were on the main line
+    se_ttd = 3, 0, 6;
+    se_half = 32, 12, 56;
+    se_ttpv = 0, -80, 200;
+    // Window at the root: score / asp_by wider; growth after a miss in 1/64; after a miss below the upper bound comes down to this point between the bounds, in 1/64
+    asp_by = 90, 20, 1000;
+    asp_grow = 32, 4, 192;
+    asp_mid = 32, 0, 64;
+    // Null move: at most so many plies more for a good evaluation
+    nmp_cap = 3, 0, 8;
+    // Captures: worth of the victim in their order; how much a good record may forgive in the exchange (more = less)
+    mvv = 24, 4, 96;
+    good_cap = 48, 8, 1000;
+    // Up to this depth later moves get less depth once a move has raised alpha
+    alpha_to = 14, 3, 60;
+    // Moves at the root, after the first, that are never reduced
+    root_full = 1, 0, 8;
+    // A reduced move that looked good and then failed gets a malus (memory)
+    post_bad = 0, 0, 400;
+    // A move that beats beta by 1000 - bonus_far or more is praised like one ply deeper (memory)
+    bonus_far = 0, 0, 1000;
+    // Late move pruning waits longer on the main line (memory)
+    lmp_pv = 0, -32, 256;
+    // Reductions by how much our evaluation has risen in two plies, full effect at 200 (memory)
+    lmr_rise = 0, -2000, 3000;
+    // Where the evaluation has been corrected a lot: wider futility margin (own), double extension sooner (memory)
+    fp_corr = 0, -64, 256;
+    se_corr = 0, -64, 256;
+    // A cut node without a hash move and at least 17 - iir_two plies loses two plies instead of one (memory)
+    iir_two = 0, 0, 14;
+    // Reductions below zero may lengthen moves off the main line too (memory)
+    lmr_ext = 0, 0, 1;
+    // Captures that lose material are reduced more (own; the order knows them, the reduction did not)
+    lmr_bad = 0, -1024, 3000;
+    // Of the quiet moves that were tried in vain the later ones get a smaller malus (memory)
+    malus_less = 0, 0, 64;
+    // The record of a quiet move, for pruning and reductions, counts the move four plies back too, in 1/64 (memory)
+    hist_c4 = 0, 0, 128;
+    // The first move of a node on the main line gets one ply more if it gives check or takes back, and loses nothing (public: Shannon 1950 names both as forcing moves)
+    chk_ext = 0, 0, 1;
+    recap_ext = 0, 0, 1;
+    // The tables of the moves' records begin a game with this value instead of 0: an unknown move counts less than a middling one (memory; ord_new did the same at a cost of 6.7% speed, this is free)
+    init_cont = 0, -6000, 3000;
+    init_pawn = 0, -6000, 3000;
+    init_cap = 0, -6000, 3000;
+    // Centre of the first window: last score, or so much (in 1/64) towards the running mean of the scores (memory; measured: scores swing back after a jump)
+    asp_avg = 0, 0, 96;
+    // A quiet move that takes back our last one is reduced more (own)
+    undo = 0, -1024, 4000;
+    // Quiet moves that take a man away from a cheaper attacker, and pawns that reach the sixth or seventh rank, are reduced less (own; memory)
+    esc_lmr = 0, -1024, 3000;
+    push_lmr = 0, -1024, 3000;
+    // Reductions at nodes where every move is expected to fail: more after many cuts below; all of them larger, the more so the less depth is left (memory)
+    cutoff_all = 0, -1024, 3000;
+    all_scale = 0, -128, 1024;
+    // Captures are reduced less the more they take, by so much for each pawn's worth (memory)
+    lmr_vic = 0, -100, 800;
+    // A stored "good enough" ends a node only if it comes from a search at least one ply deeper (memory)
+    tt_high = 0, 0, 1;
+    // The change of the evaluation after the opponent's quiet move also goes into the records by pawn structure, share in 1/64 (memory)
+    hind_more = 0, 0, 128;
+    // Reverse futility also at nodes that once were on the main line, with 1000 - rfp_pv more margin (own)
+    rfp_pv = 0, 0, 1000;
+    // --- RULES SWITCHED OFF (the habit of testing whether a rule can go: Stockfish's testers; many at once by lot: Fisher 1935). 1 = the rule is gone.
+    // No killer move; no cut because several moves would do; no praise for a quiet hash move that cuts; no bonus after a second look that cuts
+    no_killer = 0, 0, 1;
+    no_multicut = 0, 0, 1;
+    no_ttpraise = 0, 0, 1;
+    no_postbonus = 0, 0, 1;
+    // No records by pawn structure at all (order: ord_pawn=0 as well)
+    no_pawnhist = 0, 0, 1;
+    // A draw is worth exactly nothing, without the little dice
+    no_dice = 0, 0, 1;
+    // The depth at the root is not taken back while the score rises
+    asp_keep = 0, 0, 1;
+    // Nobody remembers that a position once stood on the main line
+    no_ttpv = 0, 0, 1;
+    // Passing is tried at every node, not only where a cut is expected
+    nmp_any = 0, 0, 1;
+    // A quiet move that cuts at once at depth 1 is praised like any other
+    quick_cut = 0, 0, 1;
+    // Late moves are given up at the same number, improving or not (the mean of both)
+    lmp_same = 0, 0, 1;
+    // What keeps the mean reduction the same when one of its terms goes
+    lmr_sa = 0, -2000, 2000;
+    lmr_sb = 0, -2000, 2000;
+    lmr_sc = 0, -2000, 2000;
+    // Three more tables of corrections, weights as those of the others (28 to 37): by the files with passed pawns, by the pawns before the kings, by the men that hang (see keys.rs)
+    cor_pass = 0, 0, 120;
+    cor_shield = 0, 0, 120;
+    cor_tens = 0, 0, 120;
+    // Percent more time after a reply that was not the expected one, and four fifths of that less after the expected one (public: Triumviratus 9.0, Coda, autumn 2026)
+    tm_surp = 0, 0, 100;
+    // Percent more time with twice the opponent's clock or more, as much less with half of it (public: Stockfish test 7113, September 2026)
+    tm_lead = 0, 0, 100;
+    // The clock is never shared out over fewer moves than this
+    tm_least = 3, 2, 40;
 }
 
 const fn same(a: &str, b: &str) -> bool {
@@ -399,5 +524,12 @@ mod tests {
             }
         }
         assert!(p == quick() && p != DEFAULT);
+    }
+
+    /// Every number that is played lies within the range that is given for it.
+    #[test]
+    fn values_within_their_ranges() {
+        let bad: Vec<String> = KNOWN.iter().flat_map(|k| INFO.iter().filter(|x| !(x.2..=x.3).contains(&k.get(x.0).unwrap()))).map(|x| format!("{x:?}")).collect();
+        assert!(bad.is_empty(), "{bad:?}");
     }
 }

@@ -171,7 +171,7 @@ fn next(p: &Position, b: &mut Bits) -> Option<Move> {
             // Taking en passant only counts if it is legal.
             let ep = if p.ep != NO_SQ && p.legal_moves().as_slice().iter().any(|m| m.flag() == flag::EP) { bit(p.ep as usize) } else { 0 };
             let step = |s: usize| if us == 0 { s + 8 } else { s - 8 };
-            let mut to = t().pawn[us][from] & (theirs | ep);
+            let mut to = t().pawn(us, from) & (theirs | ep);
             let one = step(from);
             if p.board[one] == NO_PIECE {
                 to |= bit(one);
@@ -188,7 +188,7 @@ fn next(p: &Position, b: &mut Bits) -> Option<Move> {
             }
         }
         KING => {
-            let to = t().king[from] & !ours;
+            let to = t().king(from) & !ours;
             let (long, short) = ([2, 8][us], [1, 4][us]);
             let n = to.count_ones() as usize;
             let i = b.choose(n + (p.castling & (long | short)).count_ones() as usize);

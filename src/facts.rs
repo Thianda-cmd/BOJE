@@ -10,6 +10,7 @@
 
 use crate::attacks::*;
 use crate::position::Position;
+use crate::rel::RELW;
 use crate::threats::knight_set_attacks;
 use crate::types::*;
 
@@ -138,7 +139,13 @@ pub struct Attacks {
     pub diagonal: [Bb; 2],
     /// Men that stand alone between the enemy king and a slider of their own side.
     pub discover: Bb,
+    /// See there.
+    pub sets: Sets,
 }
+
+/// Squares attacked by rooks, queens, bishops, knights, pawns, kings, White's and Black's in turns. Only programs with relations
+/// between the men want to know them (kept.rs).
+pub type Sets = [Bb; if RELW > 0 { 12 } else { 0 }];
 
 /// Rows of the active facts, as White and as Black see them, in the same order.
 pub struct Rows {
@@ -252,7 +259,7 @@ pub fn collect_plain<const BITS: u32>(p: &Position, flip: [u8; 2], out: &mut Row
             diagonals(of(c, BISHOP), !occ),
             lines(of(c, ROOK), !occ),
             lines(of(c, QUEEN), !occ) | diagonals(of(c, QUEEN), !occ),
-            tb.king[kings[c]],
+            tb.king(kings[c]),
         ]
     });
     for c in 0..2 {
@@ -260,6 +267,11 @@ pub fn collect_plain<const BITS: u32>(p: &Position, flip: [u8; 2], out: &mut Row
         let minor = h[PAWN] | h[KNIGHT] | h[BISHOP];
         let rook = minor | h[ROOK];
         info.by[c] = [h[PAWN], minor, rook, rook | h[QUEEN] | h[KING]];
+    }
+    if RELW > 0 {
+        for (i, k) in [ROOK, QUEEN, BISHOP, KNIGHT, PAWN, KING].into_iter().enumerate() {
+            (info.sets[2 * i], info.sets[2 * i + 1]) = (hits[0][k], hits[1][k]);
+        }
     }
     let any = [info.by[0][3], info.by[1][3]];
     // The men that stand alone between a king and an enemy slider.
@@ -367,7 +379,7 @@ pub fn collect_plain<const BITS: u32>(p: &Position, flip: [u8; 2], out: &mut Row
         if BITS & CHECKS != 0 {
             let safe = !p.colors[c] & !any[foe];
             let (l, d) = (info.line[foe], info.diagonal[foe]);
-            for (i, from) in [tb.knight[kings[foe]], d, l, d | l].into_iter().enumerate() {
+            for (i, from) in [tb.knight(kings[foe]), d, l, d | l].into_iter().enumerate() {
                 let x = (hits[c][KNIGHT + i] & from & safe).count_ones().min(3) as usize;
                 if x > 0 {
                     emit!(out, at(BITS, CHECKS), |v| ((c ^ v) * 4 + i) * 3 + x - 1);
@@ -689,7 +701,7 @@ mod fast {
             let queen = _mm512_extracti64x2_epi64::<1>(sets);
             let bishop = _mm512_extracti64x2_epi64::<2>(sets);
             let sets = _mm512_inserti64x2::<3>(sets, knights);
-            let king = two_of(tb.king[kings[0]], tb.king[kings[1]]);
+            let king = two_of(tb.king(kings[0]), tb.king(kings[1]));
             // Attacked by pawns, also by minor pieces, also by rooks, by anything.
             let by0 = turn(guarded);
             let by1 = or3(by0, knights, bishop);
@@ -700,6 +712,11 @@ mod fast {
             _mm_storeu_si128(to.add(1), _mm_unpacklo_epi64(by2, by3));
             _mm_storeu_si128(to.add(2), _mm_unpackhi_epi64(by0, by1));
             _mm_storeu_si128(to.add(3), _mm_unpackhi_epi64(by2, by3));
+            if RELW > 0 {
+                _mm512_storeu_si512(info.sets.as_mut_ptr() as *mut _, sets);
+                _mm_storeu_si128(info.sets.as_mut_ptr().add(8) as *mut _, by0);
+                _mm_storeu_si128(info.sets.as_mut_ptr().add(10) as *mut _, king);
+            }
             // The same by the other side.
             let (foe0, foe1, foe2, foe3) = (swap(by0), swap(by1), swap(by2), swap(by3));
             let lines = merge(rays);
@@ -716,7 +733,7 @@ mod fast {
             // From where the men of a set would give check to the other king.
             let swapped = _mm512_shuffle_epi32::<0b01_00_11_10>(lines);
             let from = _mm512_mask_blend_epi64(0b1100, swapped, both(swapped));
-            let from = _mm512_inserti64x2::<3>(from, two_of(tb.knight[kings[1]], tb.knight[kings[0]]));
+            let from = _mm512_inserti64x2::<3>(from, two_of(tb.knight(kings[1]), tb.knight(kings[0])));
             let count = |x| _mm512_popcnt_epi64(x);
             let near = count(and(sets, _mm512_broadcast_i64x2(ring)));
             let open = count(and(sets, _mm512_broadcast_i64x2(free)));
@@ -1145,7 +1162,7 @@ mod fast {
                     or2(_mm_slli_epi64::<8>(far), _mm_srli_epi64::<8>(far)),
                 )
             };
-            let king = _mm_set_epi64x(tb.king[kings[1]] as i64, tb.king[kings[0]] as i64);
+            let king = _mm_set_epi64x(tb.king(kings[1]) as i64, tb.king(kings[0]) as i64);
             let (rook, bishop) = (low(rook_bishop), high(rook_bishop));
             // Attacked by pawns, also by minor pieces, also by rooks, by anything.
             let by1 = or2(by0, or2(knights, bishop));
@@ -1156,6 +1173,12 @@ mod fast {
             _mm_storeu_si128(to.add(1), _mm_unpacklo_epi64(by2, by3));
             _mm_storeu_si128(to.add(2), _mm_unpackhi_epi64(by0, by1));
             _mm_storeu_si128(to.add(3), _mm_unpackhi_epi64(by2, by3));
+            if RELW > 0 {
+                let to = info.sets.as_mut_ptr() as *mut __m128i;
+                for (i, x) in [rook, queen, bishop, knights, by0, king].into_iter().enumerate() {
+                    _mm_storeu_si128(to.add(i), x);
+                }
+            }
             // The same by the other side.
             let (foe0, foe1, foe2, foe3) = (swap(by0), swap(by1), swap(by2), swap(by3));
             _mm_storeu_si128(info.line.as_mut_ptr() as *mut _, low(lines));
@@ -1257,7 +1280,7 @@ mod fast {
                 let queen_knight = pair(queen, knights);
                 // From where the men of a set would give check to the other king.
                 let from = _mm256_shuffle_epi32::<0b01_00_11_10>(lines);
-                let from2 = pair(join(from), _mm_set_epi64x(tb.knight[kings[0]] as i64, tb.knight[kings[1]] as i64));
+                let from2 = pair(join(from), _mm_set_epi64x(tb.knight(kings[0]) as i64, tb.knight(kings[1]) as i64));
                 let nibble = _mm256_set1_epi8(15);
                 let ones = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4));
                 let zero = _mm256_setzero_si256();

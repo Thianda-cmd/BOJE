@@ -287,6 +287,9 @@ impl Uci {
                         println!("option name {n} type spin default {d} min {lo} max {hi}");
                     }
                 }
+                if let Some(s) = nnue::default_net().and_then(|n| n.about()) {
+                    println!("info string {s}");
+                }
                 println!("info string code for {BUILT_FOR} processors");
                 println!("uciok");
             }
@@ -437,6 +440,9 @@ impl Uci {
                         self.sh.tt.clear();
                         self.pool.each(|s| s.set_net(n));
                         println!("info string network loaded: {val}");
+                        if let Some(s) = n.about() {
+                            println!("info string {s}");
+                        }
                     }
                     Err(e) => println!("info string network NOT loaded: {e}"),
                 }

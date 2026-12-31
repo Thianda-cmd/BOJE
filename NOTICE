@@ -13,6 +13,10 @@ The search follows the design of Stockfish, Copyright (C) The Stockfish develope
 evaluation that of Ethereal, Copyright (C) Andrew Grant; both are free software under the GNU General
 Public License, version 3 or later. BOJE's own text was written in December 2026.
 
+BOJE's network was trained with data of the Leela Chess Zero project and with the collection
+sf-searchtree-bt4 by xushawn (positions out of Stockfish's search, judged by a network of the Leela
+project). Both are made available under the Open Database License (ODbL) 1.0. DATA.md says more.
+
 Additional terms under section 7 of that licence, for what the BOJE project itself has added:
 
 1. Credit (7 b). Keep this notice, and say "based on BOJE by Mikolaj Boje" in the documentation or the
